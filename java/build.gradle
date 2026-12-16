@@ -1,0 +1,27 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+group = 'dev.argus'
+version = '0.1.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+sourceSets {
+    test {
+        java { srcDirs = ['src/main/java', 'src/test/java'] }
+    }
+}
+
+application {
+    mainClass = 'dev.argus.realip.Conformance'
+}
+
+// Run conformance:  gradle run --args="../spec/vectors/realip-v1.json"
+// Or without gradle: javac -d out src/main/java/dev/argus/realip/*.java src/test/java/dev/argus/realip/*.java \
+//                     && java -cp out dev.argus.realip.Conformance ../spec/vectors/realip-v1.json

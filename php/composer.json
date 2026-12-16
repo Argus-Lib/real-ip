@@ -1,0 +1,12 @@
+{
+  "name": "argus-lib/real-ip",
+  "description": "Argus real client IP resolution behind proxies/CDNs — fail-closed trusted-proxy walk. Zero dependencies.",
+  "type": "library",
+  "license": "Apache-2.0",
+  "require": {
+    "php": ">=8.0"
+  },
+  "autoload": {
+    "files": ["argus_realip.php"]
+  }
+}

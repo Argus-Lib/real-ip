@@ -1,0 +1,12 @@
+# language dirs (their own projects/repos own their lockfiles)
+node/dist/
+node/node_modules/
+python/__pycache__/
+rust/target/
+go/go.sum
+cpp/build/
+java/out/
+java/build/
+*.o
+*.class
+.DS_Store

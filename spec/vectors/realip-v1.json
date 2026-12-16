@@ -1,0 +1,242 @@
+{
+  "version": 1,
+  "project": "real-ip",
+  "cases": [
+    {
+      "name": "direct-untrusted-ignores-forgeable-xff",
+      "remoteAddr": "203.0.113.7",
+      "headers": {
+        "x-forwarded-for": "1.1.1.1"
+      },
+      "expect": "203.0.113.7"
+    },
+    {
+      "name": "trusted-loopback-single-xff",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "203.0.113.9"
+      },
+      "expect": "203.0.113.9"
+    },
+    {
+      "name": "xff-chain-skips-trusted-rightmost",
+      "remoteAddr": "10.0.0.1",
+      "headers": {
+        "x-forwarded-for": "203.0.113.5, 10.0.0.2"
+      },
+      "config": {
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ]
+      },
+      "expect": "203.0.113.5"
+    },
+    {
+      "name": "spoofed-leftmost-rejected-returns-rightmost-untrusted",
+      "remoteAddr": "10.0.0.1",
+      "headers": {
+        "x-forwarded-for": "6.6.6.6, 203.0.113.5"
+      },
+      "config": {
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ]
+      },
+      "expect": "203.0.113.5"
+    },
+    {
+      "name": "multi-hop-rightmost-untrusted",
+      "remoteAddr": "10.0.0.1",
+      "headers": {
+        "x-forwarded-for": "203.0.113.5, 198.51.100.7, 10.0.0.9"
+      },
+      "config": {
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ]
+      },
+      "expect": "198.51.100.7"
+    },
+    {
+      "name": "all-hops-trusted-returns-leftmost",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "10.0.0.5, 10.0.0.6"
+      },
+      "config": {
+        "trusted_proxies": [
+          "127.0.0.0/8",
+          "10.0.0.0/8"
+        ]
+      },
+      "expect": "10.0.0.5"
+    },
+    {
+      "name": "ipv4-mapped-demap-on",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "::ffff:203.0.113.10"
+      },
+      "expect": "203.0.113.10"
+    },
+    {
+      "name": "ipv4-mapped-demap-off",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "::ffff:203.0.113.10"
+      },
+      "config": {
+        "demap_ipv4": false
+      },
+      "expect": "::ffff:203.0.113.10"
+    },
+    {
+      "name": "bracketed-ipv6-with-port",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "[2001:db8::1]:443"
+      },
+      "expect": "2001:db8::1"
+    },
+    {
+      "name": "ipv6-zone-id-stripped",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "fe80::1%eth0"
+      },
+      "expect": "fe80::1"
+    },
+    {
+      "name": "forwarded-rfc7239-for-quoted-ipv6",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "forwarded": "For=\"[2001:db8:cafe::1]:4711\";by=proxy"
+      },
+      "expect": "2001:db8:cafe::1"
+    },
+    {
+      "name": "header-order-prefers-x-real-ip",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "203.0.113.20",
+        "x-real-ip": "198.51.100.9"
+      },
+      "config": {
+        "header_order": [
+          "x-real-ip",
+          "x-forwarded-for"
+        ]
+      },
+      "expect": "198.51.100.9"
+    },
+    {
+      "name": "custom-cdn-header",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "1.2.3.4",
+        "cf-connecting-ip": "203.0.113.30"
+      },
+      "config": {
+        "header_order": [
+          "cf-connecting-ip",
+          "x-forwarded-for"
+        ]
+      },
+      "expect": "203.0.113.30"
+    },
+    {
+      "name": "trusted-peer-no-headers",
+      "remoteAddr": "127.0.0.1",
+      "headers": {},
+      "expect": "127.0.0.1"
+    },
+    {
+      "name": "invalid-remote-addr-null",
+      "remoteAddr": "not-an-ip",
+      "headers": {
+        "x-forwarded-for": "1.2.3.4"
+      },
+      "expect": null
+    },
+    {
+      "name": "garbage-xff-entry-skipped",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "unknown, 203.0.113.40"
+      },
+      "expect": "203.0.113.40"
+    },
+    {
+      "name": "all-xff-invalid-falls-back-to-peer",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "garbage, nope"
+      },
+      "expect": "127.0.0.1"
+    },
+    {
+      "name": "leading-zero-octet-invalid",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "010.1.1.1"
+      },
+      "expect": "127.0.0.1"
+    },
+    {
+      "name": "ipv6-canonical-upper-and-zeros",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "2001:0DB8:0000:0000:0000:0000:0000:0001"
+      },
+      "expect": "2001:db8::1"
+    },
+    {
+      "name": "ipv6-canonical-leftmost-longest-tie",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "0:0:1:0:0:1:0:0"
+      },
+      "expect": "::1:0:0:1:0:0"
+    },
+    {
+      "name": "xff-equals-trusted-peer",
+      "remoteAddr": "127.0.0.1",
+      "headers": {
+        "x-forwarded-for": "127.0.0.1"
+      },
+      "expect": "127.0.0.1"
+    },
+    {
+      "name": "v6-loopback-trusted-peer",
+      "remoteAddr": "::1",
+      "headers": {
+        "x-forwarded-for": "2001:db8::9"
+      },
+      "expect": "2001:db8::9"
+    },
+    {
+      "name": "v6-untrusted-peer-ignores-xff",
+      "remoteAddr": "2001:db8::1",
+      "headers": {
+        "x-forwarded-for": "2001:db8::9"
+      },
+      "expect": "2001:db8::1"
+    },
+    {
+      "name": "repeated-xff-header-lines",
+      "remoteAddr": "10.0.0.1",
+      "headers": {
+        "x-forwarded-for": [
+          "203.0.113.60",
+          "10.0.0.2"
+        ]
+      },
+      "config": {
+        "trusted_proxies": [
+          "10.0.0.0/8"
+        ]
+      },
+      "expect": "203.0.113.60"
+    }
+  ]
+}

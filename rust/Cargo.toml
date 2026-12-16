@@ -1,0 +1,11 @@
+[package]
+name = "argus-realip"
+version = "0.1.0"
+edition = "2021"
+description = "Argus real client IP resolution behind proxies/CDNs — fail-closed trusted-proxy walk."
+license = "Apache-2.0"
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"
