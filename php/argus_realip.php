@@ -7,6 +7,15 @@
 const DEFAULT_TRUSTED = ['127.0.0.0/8', '::1/128'];
 const DEFAULT_ORDER = ['x-forwarded-for', 'forwarded', 'x-real-ip'];
 
+// advisory CDN signatures: [name, client header, [signature headers]]
+const CDN_SIGNATURES = [
+    ['cloudflare', 'cf-connecting-ip', ['cf-connecting-ip', 'cf-ray']],
+    ['cloudfront', 'cloudfront-viewer-address', ['x-amz-cf-id']],
+    ['fastly', 'fastly-client-ip', ['fastly-client-ip']],
+    ['akamai', 'true-client-ip', ['true-client-ip']],
+    ['azure', 'x-azure-clientip', ['x-azure-clientip', 'x-azure-ref']],
+];
+
 function parse_v4(string $s): ?array {
     $parts = explode('.', $s);
     if (count($parts) !== 4) {
@@ -256,21 +265,86 @@ function extract_chain(string $name, array $lh, bool $demap): array {
     return $out;
 }
 
+function lower_headers(array $headers): array {
+    $lh = [];
+    foreach ($headers as $k => $v) {
+        $lh[strtolower((string) $k)] = is_array($v) ? $v : [$v];
+    }
+    return $lh;
+}
+
+function first_csv(?array $vals, bool $demap): ?string {
+    if (!$vals || count($vals) === 0) {
+        return null;
+    }
+    $tok = explode(',', (string) $vals[0])[0];
+    return normalize($tok, $demap);
+}
+
+/** Authoritative: first configured CDN whose ranges contain the peer → ['name'=>, 'client_ip'=>]. */
+function detect_cdn(string $remoteAddr, array $headers, ?array $cdn, bool $demap = true): ?array {
+    if (!$cdn) {
+        return null;
+    }
+    $peer = normalize($remoteAddr, $demap);
+    if ($peer === null) {
+        return null;
+    }
+    $lh = lower_headers($headers);
+    foreach ($cdn as $e) {
+        if (is_trusted($peer, $e['ranges'])) {
+            return [
+                'name' => $e['name'],
+                'client_ip' => first_csv($lh[strtolower($e['header'])] ?? null, $demap),
+            ];
+        }
+    }
+    return null;
+}
+
+/** ADVISORY only: first known CDN whose signature header is present (for logging). */
+function cdn_hint(array $headers): ?string {
+    $lh = lower_headers($headers);
+    foreach (CDN_SIGNATURES as $s) {
+        foreach ($s[2] as $sig) {
+            if (array_key_exists($sig, $lh)) {
+                return $s[0];
+            }
+        }
+    }
+    return null;
+}
+
 /** @return ?string */
 function real_ip(string $remoteAddr, array $headers, array $opts = []): ?string {
     $demap = $opts['demap_ipv4'] ?? true;
     $trusted = $opts['trusted_proxies'] ?? DEFAULT_TRUSTED;
     $order = $opts['header_order'] ?? DEFAULT_ORDER;
+    $cdn = $opts['cdn'] ?? [];
     $peer = normalize($remoteAddr, $demap);
     if ($peer === null) {
         return null;
     }
-    if (!is_trusted($peer, $trusted)) {
-        return $peer;
+    $lh = lower_headers($headers);
+
+    // CDN edge path — peer inside a configured CDN's ranges: its header is authoritative.
+    foreach ($cdn as $e) {
+        if (is_trusted($peer, $e['ranges'])) {
+            $client = first_csv($lh[strtolower($e['header'])] ?? null, $demap);
+            if ($client !== null) {
+                return $client;
+            }
+            break; // matched but header missing/invalid → fall through to the walk
+        }
     }
-    $lh = [];
-    foreach ($headers as $k => $v) {
-        $lh[strtolower((string) $k)] = is_array($v) ? $v : [$v];
+
+    // Direct / own-proxy path. CDN ranges count as trusted.
+    $trustedAll = $trusted;
+    foreach ($cdn as $e) {
+        $trustedAll = array_merge($trustedAll, $e['ranges']);
+    }
+    if (!is_trusted($peer, $trustedAll)) {
+        return $peer;
     }
     foreach ($order as $name) {
         $chain = extract_chain($name, $lh, $demap);
@@ -278,7 +352,7 @@ function real_ip(string $remoteAddr, array $headers, array $opts = []): ?string 
             continue;
         }
         for ($i = count($chain) - 1; $i >= 0; $i--) {
-            if (!is_trusted($chain[$i], $trusted)) {
+            if (!is_trusted($chain[$i], $trustedAll)) {
                 return $chain[$i];
             }
         }

@@ -208,6 +208,58 @@ function M.is_trusted(ip, trusted)
   return false
 end
 
+-- advisory CDN signatures: { name, client header, {signature headers} }
+local CDN_SIGNATURES = {
+  { "cloudflare", "cf-connecting-ip", { "cf-connecting-ip", "cf-ray" } },
+  { "cloudfront", "cloudfront-viewer-address", { "x-amz-cf-id" } },
+  { "fastly", "fastly-client-ip", { "fastly-client-ip" } },
+  { "akamai", "true-client-ip", { "true-client-ip" } },
+  { "azure", "x-azure-clientip", { "x-azure-clientip", "x-azure-ref" } },
+}
+
+local function lower_headers(headers)
+  local lh = {}
+  for k, v in pairs(headers or {}) do
+    local key = k:lower()
+    lh[key] = lh[key] or {}
+    if type(v) == "table" then for _, x in ipairs(v) do lh[key][#lh[key] + 1] = tostring(x) end
+    else lh[key][#lh[key] + 1] = tostring(v) end
+  end
+  return lh
+end
+
+local function first_csv(vals, demap)
+  if not vals or #vals == 0 then return nil end
+  local tok = vals[1]:match("^[^,]*") or vals[1]
+  return M.normalize(tok, demap)
+end
+
+-- Authoritative: first configured CDN whose ranges contain the peer → {name, client_ip}.
+function M.detect_cdn(remote_addr, headers, cdn, demap)
+  if demap == nil then demap = true end
+  if not cdn or #cdn == 0 then return nil end
+  local peer = M.normalize(remote_addr, demap)
+  if not peer then return nil end
+  local lh = lower_headers(headers)
+  for _, e in ipairs(cdn) do
+    if M.is_trusted(peer, e.ranges) then
+      return { name = e.name, client_ip = first_csv(lh[e.header:lower()], demap) }
+    end
+  end
+  return nil
+end
+
+-- ADVISORY only: first known CDN whose signature header is present (for logging).
+function M.cdn_hint(headers)
+  local lh = lower_headers(headers)
+  for _, s in ipairs(CDN_SIGNATURES) do
+    for _, sig in ipairs(s[3]) do
+      if lh[sig] then return s[1] end
+    end
+  end
+  return nil
+end
+
 local function for_tokens(value)
   local out = {}
   local lower = value:lower()
@@ -260,28 +312,37 @@ local function extract_chain(name, lh, demap)
   return out
 end
 
--- headers: table name -> string | list-of-strings. opts: {trusted_proxies,header_order,demap_ipv4}
+-- headers: table name -> string | list-of-strings. opts: {trusted_proxies,header_order,demap_ipv4,cdn}
 function M.real_ip(remote_addr, headers, opts)
   opts = opts or {}
   local demap = opts.demap_ipv4
   if demap == nil then demap = true end
   local trusted = opts.trusted_proxies or M.DEFAULT_TRUSTED
   local order = opts.header_order or M.DEFAULT_ORDER
+  local cdn = opts.cdn or {}
   local peer = M.normalize(remote_addr, demap)
   if not peer then return nil end
-  if not M.is_trusted(peer, trusted) then return peer end
-  local lh = {}
-  for k, v in pairs(headers or {}) do
-    local key = k:lower()
-    lh[key] = lh[key] or {}
-    if type(v) == "table" then for _, x in ipairs(v) do lh[key][#lh[key] + 1] = tostring(x) end
-    else lh[key][#lh[key] + 1] = tostring(v) end
+  local lh = lower_headers(headers)
+
+  -- CDN edge path — peer inside a configured CDN's ranges: its header is authoritative.
+  for _, e in ipairs(cdn) do
+    if M.is_trusted(peer, e.ranges) then
+      local client = first_csv(lh[e.header:lower()], demap)
+      if client then return client end
+      break -- matched but header missing/invalid → fall through to the walk
+    end
   end
+
+  -- Direct / own-proxy path. CDN ranges count as trusted.
+  local trusted_all = {}
+  for _, r in ipairs(trusted) do trusted_all[#trusted_all + 1] = r end
+  for _, e in ipairs(cdn) do for _, r in ipairs(e.ranges) do trusted_all[#trusted_all + 1] = r end end
+  if not M.is_trusted(peer, trusted_all) then return peer end
   for _, name in ipairs(order) do
     local chain = extract_chain(name, lh, demap)
     if #chain > 0 then
       for i = #chain, 1, -1 do
-        if not M.is_trusted(chain[i], trusted) then return chain[i] end
+        if not M.is_trusted(chain[i], trusted_all) then return chain[i] end
       end
       return chain[1]
     end

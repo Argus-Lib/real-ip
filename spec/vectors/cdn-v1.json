@@ -1,0 +1,187 @@
+{
+  "version": 1,
+  "project": "real-ip",
+  "note": "CDN edge/direct cases. Ranges below are ILLUSTRATIVE (documentation blocks); real deployments load published CDN ranges (see spec/README.md).",
+  "cases": [
+    {
+      "name": "cdn-edge-cloudflare-uses-cf-header",
+      "remoteAddr": "203.0.113.10",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.7"
+      },
+      "config": {
+        "cdn": [
+          {
+            "name": "cloudflare",
+            "header": "cf-connecting-ip",
+            "ranges": [
+              "203.0.113.0/24"
+            ]
+          }
+        ]
+      },
+      "expect": "192.0.2.7"
+    },
+    {
+      "name": "cdn-edge-fastly-uses-fastly-header",
+      "remoteAddr": "198.51.100.5",
+      "headers": {
+        "fastly-client-ip": "192.0.2.8"
+      },
+      "config": {
+        "cdn": [
+          {
+            "name": "fastly",
+            "header": "fastly-client-ip",
+            "ranges": [
+              "198.51.100.0/24"
+            ]
+          }
+        ]
+      },
+      "expect": "192.0.2.8"
+    },
+    {
+      "name": "cdn-edge-header-nonip-falls-through-to-walk",
+      "remoteAddr": "203.0.113.10",
+      "headers": {
+        "x-forwarded-for": "192.0.2.9"
+      },
+      "config": {
+        "cdn": [
+          {
+            "name": "cloudflare",
+            "header": "cf-connecting-ip",
+            "ranges": [
+              "203.0.113.0/24"
+            ]
+          }
+        ]
+      },
+      "expect": "192.0.2.9"
+    },
+    {
+      "name": "cdn-header-spoofed-direct-connection-ignored",
+      "remoteAddr": "192.0.2.55",
+      "headers": {
+        "cf-connecting-ip": "10.0.0.1"
+      },
+      "config": {
+        "cdn": [
+          {
+            "name": "cloudflare",
+            "header": "cf-connecting-ip",
+            "ranges": [
+              "203.0.113.0/24"
+            ]
+          }
+        ]
+      },
+      "expect": "192.0.2.55"
+    },
+    {
+      "name": "cdn-multiple-first-range-match-wins",
+      "remoteAddr": "198.51.100.5",
+      "headers": {
+        "cf-connecting-ip": "10.9.9.9",
+        "fastly-client-ip": "192.0.2.11"
+      },
+      "config": {
+        "cdn": [
+          {
+            "name": "cloudflare",
+            "header": "cf-connecting-ip",
+            "ranges": [
+              "203.0.113.0/24"
+            ]
+          },
+          {
+            "name": "fastly",
+            "header": "fastly-client-ip",
+            "ranges": [
+              "198.51.100.0/24"
+            ]
+          }
+        ]
+      },
+      "expect": "192.0.2.11"
+    },
+    {
+      "name": "cdn-edge-ipv6",
+      "remoteAddr": "2001:db8:cf::5",
+      "headers": {
+        "cf-connecting-ip": "2001:db8:99::1"
+      },
+      "config": {
+        "cdn": [
+          {
+            "name": "cloudflare",
+            "header": "cf-connecting-ip",
+            "ranges": [
+              "2001:db8:cf::/48"
+            ]
+          }
+        ]
+      },
+      "expect": "2001:db8:99::1"
+    },
+    {
+      "name": "detect-cloudflare",
+      "detect": true,
+      "remoteAddr": "203.0.113.10",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.7"
+      },
+      "config": {
+        "cdn": [
+          {
+            "name": "cloudflare",
+            "header": "cf-connecting-ip",
+            "ranges": [
+              "203.0.113.0/24"
+            ]
+          }
+        ]
+      },
+      "expect": "cloudflare"
+    },
+    {
+      "name": "detect-fastly",
+      "detect": true,
+      "remoteAddr": "198.51.100.5",
+      "headers": {},
+      "config": {
+        "cdn": [
+          {
+            "name": "fastly",
+            "header": "fastly-client-ip",
+            "ranges": [
+              "198.51.100.0/24"
+            ]
+          }
+        ]
+      },
+      "expect": "fastly"
+    },
+    {
+      "name": "detect-none-direct",
+      "detect": true,
+      "remoteAddr": "192.0.2.55",
+      "headers": {
+        "cf-connecting-ip": "10.0.0.1"
+      },
+      "config": {
+        "cdn": [
+          {
+            "name": "cloudflare",
+            "header": "cf-connecting-ip",
+            "ranges": [
+              "203.0.113.0/24"
+            ]
+          }
+        ]
+      },
+      "expect": null
+    }
+  ]
+}

@@ -287,6 +287,64 @@ static std::vector<std::string> extract_chain(const std::string& name,
     return out;
 }
 
+static std::optional<std::string> first_csv(const std::vector<std::string>* vals, bool demap) {
+    if (!vals || vals->empty()) return std::nullopt;
+    std::string first = (*vals)[0];
+    size_t comma = first.find(',');
+    std::string tok = comma == std::string::npos ? first : first.substr(0, comma);
+    return normalize(tok, demap);
+}
+
+static std::string lower(const std::string& s) {
+    std::string r = s;
+    std::transform(r.begin(), r.end(), r.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    return r;
+}
+
+static std::map<std::string, std::vector<std::string>> lower_headers(
+    const std::map<std::string, std::vector<std::string>>& headers) {
+    std::map<std::string, std::vector<std::string>> lh;
+    for (const auto& kv : headers) {
+        auto& dst = lh[lower(kv.first)];
+        dst.insert(dst.end(), kv.second.begin(), kv.second.end());
+    }
+    return lh;
+}
+
+std::optional<DetectedCdn> detect_cdn(const std::string& remote_addr,
+                                      const std::map<std::string, std::vector<std::string>>& headers,
+                                      const std::vector<Cdn>& cdn, bool demap) {
+    if (cdn.empty()) return std::nullopt;
+    auto peer = normalize(remote_addr, demap);
+    if (!peer) return std::nullopt;
+    auto lh = lower_headers(headers);
+    for (const Cdn& e : cdn) {
+        if (is_trusted(*peer, e.ranges)) {
+            auto it = lh.find(lower(e.header));
+            DetectedCdn d;
+            d.name = e.name;
+            d.client_ip = first_csv(it == lh.end() ? nullptr : &it->second, demap);
+            return d;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> cdn_hint(const std::map<std::string, std::vector<std::string>>& headers) {
+    static const std::vector<std::pair<std::string, std::vector<std::string>>> sigs = {
+        {"cloudflare", {"cf-connecting-ip", "cf-ray"}},
+        {"cloudfront", {"x-amz-cf-id"}},
+        {"fastly", {"fastly-client-ip"}},
+        {"akamai", {"true-client-ip"}},
+        {"azure", {"x-azure-clientip", "x-azure-ref"}},
+    };
+    auto lh = lower_headers(headers);
+    for (const auto& s : sigs)
+        for (const std::string& h : s.second)
+            if (lh.count(h)) return s.first;
+    return std::nullopt;
+}
+
 std::optional<std::string> real_ip(const std::string& remote_addr,
                                    const std::map<std::string, std::vector<std::string>>& headers,
                                    const Options& opts) {
@@ -296,20 +354,29 @@ std::optional<std::string> real_ip(const std::string& remote_addr,
 
     std::optional<std::string> peer = normalize(remote_addr, demap);
     if (!peer) return std::nullopt;
-    if (!is_trusted(*peer, trusted)) return peer;
+    auto lh = lower_headers(headers);
 
-    std::map<std::string, std::vector<std::string>> lh;
-    for (const auto& kv : headers) {
-        std::string k = kv.first;
-        std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-        auto& dst = lh[k];
-        dst.insert(dst.end(), kv.second.begin(), kv.second.end());
+    // CDN edge path — peer inside a configured CDN's ranges: its header is authoritative.
+    for (const Cdn& e : opts.cdn) {
+        if (is_trusted(*peer, e.ranges)) {
+            auto it = lh.find(lower(e.header));
+            auto client = first_csv(it == lh.end() ? nullptr : &it->second, demap);
+            if (client) return client;
+            break;  // matched but header missing/invalid → fall through to the walk
+        }
     }
+
+    // Direct / own-proxy path. CDN ranges count as trusted.
+    std::vector<std::string> trustedAll = trusted;
+    for (const Cdn& e : opts.cdn)
+        trustedAll.insert(trustedAll.end(), e.ranges.begin(), e.ranges.end());
+    if (!is_trusted(*peer, trustedAll)) return peer;
+
     for (const std::string& name : order) {
         std::vector<std::string> chain = extract_chain(name, lh, demap);
         if (chain.empty()) continue;
         for (auto it = chain.rbegin(); it != chain.rend(); ++it)
-            if (!is_trusted(*it, trusted)) return *it;
+            if (!is_trusted(*it, trustedAll)) return *it;
         return chain.front();
     }
     return peer;

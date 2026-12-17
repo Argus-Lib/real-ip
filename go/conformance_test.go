@@ -34,36 +34,60 @@ type vec struct {
 	Name       string `json:"name"`
 	RemoteAddr string `json:"remoteAddr"`
 	Headers    hdrs   `json:"headers"`
+	Detect     bool   `json:"detect"`
 	Config     *struct {
 		TrustedProxies []string `json:"trusted_proxies"`
 		HeaderOrder    []string `json:"header_order"`
 		DemapIPv4      *bool    `json:"demap_ipv4"`
+		Cdn            []struct {
+			Name   string   `json:"name"`
+			Header string   `json:"header"`
+			Ranges []string `json:"ranges"`
+		} `json:"cdn"`
 	} `json:"config"`
 	Expect *string `json:"expect"`
 }
 
-func TestVectors(t *testing.T) {
-	b, err := os.ReadFile("../spec/vectors/realip-v1.json")
+func load(path string) []vec {
+	b, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatal(err)
+		return nil
 	}
 	var doc struct {
 		Cases []vec `json:"cases"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
-	for _, c := range doc.Cases {
+	return doc.Cases
+}
+
+func TestVectors(t *testing.T) {
+	cases := load("../spec/vectors/realip-v1.json")
+	cases = append(cases, load("../spec/vectors/cdn-v1.json")...)
+	for _, c := range cases {
 		o := Options{}
+		var cdn []Cdn
 		if c.Config != nil {
 			o.TrustedProxies = c.Config.TrustedProxies
 			o.HeaderOrder = c.Config.HeaderOrder
 			o.DemapIPv4 = c.Config.DemapIPv4
+			for _, e := range c.Config.Cdn {
+				cdn = append(cdn, Cdn{Name: e.Name, Header: e.Header, Ranges: e.Ranges})
+			}
+			o.Cdn = cdn
 		}
-		got := RealIP(c.RemoteAddr, map[string][]string(c.Headers), o)
 		want := ""
 		if c.Expect != nil {
 			want = *c.Expect
+		}
+		var got string
+		if c.Detect {
+			if d := DetectCdn(c.RemoteAddr, map[string][]string(c.Headers), cdn, true); d != nil {
+				got = d.Name
+			}
+		} else {
+			got = RealIP(c.RemoteAddr, map[string][]string(c.Headers), o)
 		}
 		if got != want {
 			t.Errorf("%s: got %q want %q", c.Name, got, want)

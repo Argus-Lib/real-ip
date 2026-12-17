@@ -89,11 +89,21 @@ public final class Conformance {
     }
 
     @SuppressWarnings("unchecked")
-    public static void main(String[] args) throws Exception {
-        String path = args.length > 0 ? args[0] : "../spec/vectors/realip-v1.json";
+    private static List<Object> load(String path) throws Exception {
         String src = new String(Files.readAllBytes(Path.of(path)));
         Map<String, Object> doc = (Map<String, Object>) new P(src).parse();
-        List<Object> cases = (List<Object>) doc.get("cases");
+        return (List<Object>) doc.get("cases");
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void main(String[] args) throws Exception {
+        String path = args.length > 0 ? args[0] : "../spec/vectors/realip-v1.json";
+        List<Object> cases = new ArrayList<>(load(path));
+        int slash = path.lastIndexOf('/');
+        String sib = (slash == -1 ? "" : path.substring(0, slash + 1)) + "cdn-v1.json";
+        if (!sib.equals(path)) {
+            try { cases.addAll(load(sib)); } catch (Exception ignore) { /* no sibling */ }
+        }
         int fail = 0;
         for (Object co : cases) {
             Map<String, Object> c = (Map<String, Object>) co;
@@ -107,13 +117,32 @@ public final class Conformance {
                 headers.put(e.getKey(), vals);
             }
             RealIp.Options o = new RealIp.Options();
+            List<RealIp.Cdn> cdn = new ArrayList<>();
             if (c.get("config") != null) {
                 Map<String, Object> k = (Map<String, Object>) c.get("config");
                 if (k.get("trusted_proxies") != null) o.trustedProxies = strList((List<Object>) k.get("trusted_proxies"));
                 if (k.get("header_order") != null) o.headerOrder = strList((List<Object>) k.get("header_order"));
                 if (k.get("demap_ipv4") != null) o.demapIpv4 = (Boolean) k.get("demap_ipv4");
+                if (k.get("cdn") != null) {
+                    for (Object eo : (List<Object>) k.get("cdn")) {
+                        Map<String, Object> em = (Map<String, Object>) eo;
+                        cdn.add(new RealIp.Cdn(
+                                (String) em.get("name"),
+                                (String) em.get("header"),
+                                strList((List<Object>) em.get("ranges"))));
+                    }
+                    o.cdn = cdn;
+                }
             }
-            String got = RealIp.realIp((String) c.get("remoteAddr"), headers, o);
+            boolean detect = Boolean.TRUE.equals(c.get("detect"));
+            String remote = (String) c.get("remoteAddr");
+            String got;
+            if (detect) {
+                RealIp.Cdn d = RealIp.detectCdn(remote, headers, cdn, o.demapIpv4 == null || o.demapIpv4);
+                got = d == null ? null : d.name;
+            } else {
+                got = RealIp.realIp(remote, headers, o);
+            }
             Object w = c.get("expect");
             String want = w == null ? null : (String) w;
             if (!java.util.Objects.equals(got, want)) {

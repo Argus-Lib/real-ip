@@ -27,6 +27,7 @@ Returns the canonical client IP string, or `null` when no valid IP can be determ
 | `trusted_proxies` | string[] | `["127.0.0.0/8", "::1/128"]` | CIDRs / literals whose forwarding headers we believe. **Fail closed**: empty/absent means trust nothing but the socket peer. |
 | `header_order` | string[] | `["x-forwarded-for", "forwarded", "x-real-ip"]` | Which forwarding headers to consult, in priority. First header present with ≥1 valid entry wins. Add custom CDN headers (e.g. `cf-connecting-ip`) to the front to prefer them. |
 | `demap_ipv4` | bool | `true` | Render IPv4-mapped IPv6 (`::ffff:a.b.c.d`) as IPv4. |
+| `cdn` | object[] | `[]` | Known CDNs: `{ name, header, ranges: [CIDR…] }`. When the socket peer is inside a CDN's `ranges`, the client IP is read from that CDN's `header` (authoritative). CDN ranges also count as trusted in the walk. See *CDN edge & direct connection*. |
 
 ## Algorithm (trusted-proxy walk)
 
@@ -54,6 +55,53 @@ For header `h` with raw value `v` (or a list of repeated header lines):
 - any other header (single or comma-list, e.g. a CDN header): split on commas, trim → list.
 
 Normalize every candidate before use; invalid → dropped.
+
+## CDN edge & direct connection
+
+A **CDN** terminates the client connection and forwards to you, so the socket peer is a
+CDN edge node and the real client IP arrives in a CDN-specific header. `real-ip` handles
+this with the `cdn` config and two helpers. The trust anchor is always **range membership**
+— a CDN header is believed **only** when the socket peer is inside that CDN's published
+ranges (otherwise any client could forge it).
+
+### `detectCdn(remoteAddr, headers, cdn) → { name, clientIp } | null`
+
+Authoritative detection. Scan `cdn` **in order**; the first whose `ranges` contain the
+socket peer wins → that CDN is in front and `clientIp` is read from its `header`
+(canonicalized). Returns `null` when no configured CDN owns the peer (a direct connection,
+or a CDN you did not configure).
+
+### `cdnHint(headers) → string | null`
+
+Advisory only — the first known CDN whose signature header(s) are present. For
+logging/telemetry; **never** trust it (headers are forgeable). Known set:
+
+| CDN | client-IP header | signature header(s) |
+|---|---|---|
+| cloudflare | `cf-connecting-ip` | `cf-connecting-ip`, `cf-ray` |
+| cloudfront | `cloudfront-viewer-address` | `x-amz-cf-id` |
+| fastly | `fastly-client-ip` | `fastly-client-ip` |
+| akamai | `true-client-ip` | `true-client-ip` |
+| azure | `x-azure-clientip` | `x-azure-clientip`, `x-azure-ref` |
+
+### `realIP` with a `cdn` config
+
+1. **CDN path** — if the socket peer is inside any configured CDN's `ranges`, return the
+   client IP from that CDN's `header` (canonicalized). If that header is missing/invalid,
+   fall through to step 2.
+2. **Direct / own-proxy path** — the trusted-proxy walk. CDN ranges count as trusted
+   (prepended), so an unconfigured CDN in front of your own LB is still walked correctly.
+3. Peer not trusted → return the peer.
+
+Thus the same call cleanly handles *behind-a-CDN*, *behind-your-own-LB*, and *direct*.
+
+### Configuring ranges
+
+Ranges change over time — keep them external and refresh them. Sources:
+Cloudflare `https://www.cloudflare.com/ips-v4`/`ips-v6`, Fastly
+`https://api.fastly.com/public-ip-list`, CloudFront
+`https://ip-ranges.amazonaws.com/ip-ranges.json` (`service == CLOUDFRONT`), Azure
+`ServiceTags_Public_*.json` (`AzureFrontDoor.*`). nginx equivalents: see [`docs/nginx.md`](../docs/nginx.md).
 
 ## Canonicalization (`normalize` → string | null)
 
@@ -97,7 +145,8 @@ A `forwarded`/CDN address that is unparseable is never trusted.
 ```
 
 `config` may be omitted to mean all defaults. A conformant port runs each case and must
-produce exactly `expect` (string, or `null`).
+produce exactly `expect` (string, or `null`). With `"detect": true`, the case instead calls
+`detectCdn(...)` and `expect` is the detected CDN **name** (string) or `null`.
 
 ## Threat model / non-goals
 

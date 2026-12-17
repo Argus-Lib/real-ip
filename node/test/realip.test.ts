@@ -2,18 +2,37 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { isTrustedIp, normalize, realIP, type RealIpOptions } from "../src/realip.js";
+import {
+  type CdnConfig,
+  type RealIpOptions,
+  cdnHint,
+  detectCdn,
+  isTrustedIp,
+  normalize,
+  realIP,
+} from "../src/realip.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const VECTORS = JSON.parse(
-  readFileSync(join(here, "../../spec/vectors/realip-v1.json"), "utf8"),
-) as { cases: Case[] };
+const load = (f: string) =>
+  JSON.parse(readFileSync(join(here, "../../spec/vectors", f), "utf8")).cases as Case[];
+const CASES: Case[] = [...load("realip-v1.json"), ...load("cdn-v1.json")];
 
+interface Cdn {
+  name: string;
+  header: string;
+  ranges: string[];
+}
 interface Case {
   name: string;
   remoteAddr: string;
   headers: Record<string, string | string[]>;
-  config?: { trusted_proxies?: string[]; header_order?: string[]; demap_ipv4?: boolean };
+  detect?: boolean;
+  config?: {
+    trusted_proxies?: string[];
+    header_order?: string[];
+    demap_ipv4?: boolean;
+    cdn?: Cdn[];
+  };
   expect: string | null;
 }
 
@@ -23,15 +42,29 @@ function toOpts(c: Case): RealIpOptions {
   if (k.trusted_proxies) o.trustedProxies = k.trusted_proxies;
   if (k.header_order) o.headerOrder = k.header_order;
   if (k.demap_ipv4 !== undefined) o.demapIpv4 = k.demap_ipv4;
+  if (k.cdn) o.cdn = k.cdn as CdnConfig[];
   return o;
 }
 
 describe("real-ip conformance vectors", () => {
-  for (const c of VECTORS.cases) {
+  for (const c of CASES) {
     it(c.name, () => {
-      expect(realIP(c.remoteAddr, c.headers, toOpts(c))).toBe(c.expect);
+      if (c.detect) {
+        const d = detectCdn(c.remoteAddr, c.headers, toOpts(c).cdn);
+        expect(d ? d.name : null).toBe(c.expect);
+      } else {
+        expect(realIP(c.remoteAddr, c.headers, toOpts(c))).toBe(c.expect);
+      }
     });
   }
+});
+
+describe("cdnHint (advisory)", () => {
+  it("detects a CDN by signature header", () => {
+    expect(cdnHint({ "cf-ray": "abc" })).toBe("cloudflare");
+    expect(cdnHint({ "x-amz-cf-id": "x" })).toBe("cloudfront");
+    expect(cdnHint({ "x-real-ip": "1.2.3.4" })).toBeNull();
+  });
 });
 
 describe("normalize", () => {

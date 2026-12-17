@@ -30,7 +30,31 @@ public final class RealIp {
         public List<String> trustedProxies; // null => DEFAULT_TRUSTED
         public List<String> headerOrder;    // null => DEFAULT_ORDER
         public Boolean demapIpv4;           // null => true
+        public List<Cdn> cdn;               // null => none
     }
+
+    /** A known CDN: name, the client-IP header it sets, and its edge ranges. */
+    public static final class Cdn {
+        public String name;
+        public String header;
+        public List<String> ranges;
+        /** Set by {@link #detectCdn}: the client IP from this CDN's header (may be null). */
+        public String detectedIp;
+        public Cdn(String name, String header, List<String> ranges) {
+            this.name = name;
+            this.header = header;
+            this.ranges = ranges;
+        }
+    }
+
+    /** Advisory CDN signatures: {name, clientHeader, {signatureHeaders}}. */
+    private static final String[][] CDN_SIGNATURES = {
+        {"cloudflare", "cf-connecting-ip", "cf-connecting-ip", "cf-ray"},
+        {"cloudfront", "cloudfront-viewer-address", "x-amz-cf-id"},
+        {"fastly", "fastly-client-ip", "fastly-client-ip"},
+        {"akamai", "true-client-ip", "true-client-ip"},
+        {"azure", "x-azure-clientip", "x-azure-clientip", "x-azure-ref"},
+    };
 
     static int[] parseV4(String s) {
         String[] p = s.split("\\.", -1);
@@ -261,26 +285,77 @@ public final class RealIp {
         return out;
     }
 
-    public static String realIp(String remoteAddr, Map<String, List<String>> headers, Options opts) {
-        boolean demap = opts != null && opts.demapIpv4 != null ? opts.demapIpv4 : true;
-        List<String> trusted = opts != null && opts.trustedProxies != null ? opts.trustedProxies : DEFAULT_TRUSTED;
-        List<String> order = opts != null && opts.headerOrder != null ? opts.headerOrder : DEFAULT_ORDER;
+    private static String contentValues(List<String> vals, boolean demap) {
+        if (vals == null || vals.isEmpty()) return null;
+        String first = vals.get(0);
+        int comma = first.indexOf(',');
+        return normalize(comma == -1 ? first : first.substring(0, comma), demap);
+    }
 
+    /** ADVISORY only: first known CDN whose signature header is present (for logging). */
+    public static String cdnHint(Map<String, List<String>> headers) {
+        Map<String, List<String>> lh = lower(headers);
+        for (String[] s : CDN_SIGNATURES) {
+            for (int i = 2; i < s.length; i++) if (lh.containsKey(s[i])) return s[0];
+        }
+        return null;
+    }
+
+    /** Authoritative: first configured CDN whose ranges contain the peer → {name, clientIp}. */
+    public static Cdn detectCdn(String remoteAddr, Map<String, List<String>> headers,
+                                List<Cdn> cdn, boolean demap) {
+        if (cdn == null || cdn.isEmpty()) return null;
         String peer = normalize(remoteAddr, demap);
         if (peer == null) return null;
-        if (!isTrusted(peer, trusted)) return peer;
+        Map<String, List<String>> lh = lower(headers);
+        for (Cdn e : cdn) {
+            if (!isTrusted(peer, e.ranges)) continue;
+            String ip = contentValues(lh.get(e.header.toLowerCase(Locale.ROOT)), demap);
+            Cdn d = new Cdn(e.name, e.header, e.ranges);
+            d.detectedIp = ip;
+            return d;
+        }
+        return null;
+    }
 
+    private static Map<String, List<String>> lower(Map<String, List<String>> headers) {
         Map<String, List<String>> lh = new LinkedHashMap<>();
         if (headers != null)
             for (Map.Entry<String, List<String>> e : headers.entrySet())
                 lh.computeIfAbsent(e.getKey().toLowerCase(Locale.ROOT), k -> new ArrayList<>())
                         .addAll(e.getValue());
+        return lh;
+    }
+
+    public static String realIp(String remoteAddr, Map<String, List<String>> headers, Options opts) {
+        boolean demap = opts != null && opts.demapIpv4 != null ? opts.demapIpv4 : true;
+        List<String> trusted = opts != null && opts.trustedProxies != null ? opts.trustedProxies : DEFAULT_TRUSTED;
+        List<String> order = opts != null && opts.headerOrder != null ? opts.headerOrder : DEFAULT_ORDER;
+        List<Cdn> cdn = opts != null && opts.cdn != null ? opts.cdn : List.of();
+
+        String peer = normalize(remoteAddr, demap);
+        if (peer == null) return null;
+        Map<String, List<String>> lh = lower(headers);
+
+        // CDN edge path — peer inside a configured CDN's ranges: its header is authoritative.
+        for (Cdn e : cdn) {
+            if (isTrusted(peer, e.ranges)) {
+                String client = contentValues(lh.get(e.header.toLowerCase(Locale.ROOT)), demap);
+                if (client != null) return client;
+                break; // matched but header missing/invalid → fall through to the walk
+            }
+        }
+
+        // Direct / own-proxy path. CDN ranges count as trusted.
+        List<String> trustedAll = new ArrayList<>(trusted);
+        for (Cdn e : cdn) trustedAll.addAll(e.ranges);
+        if (!isTrusted(peer, trustedAll)) return peer;
 
         for (String name : order) {
             List<String> chain = extractChain(name, lh, demap);
             if (chain.isEmpty()) continue;
             for (int i = chain.size() - 1; i >= 0; i--)
-                if (!isTrusted(chain.get(i), trusted)) return chain.get(i);
+                if (!isTrusted(chain.get(i), trustedAll)) return chain.get(i);
             return chain.get(0);
         }
         return peer;

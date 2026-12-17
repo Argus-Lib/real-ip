@@ -19,7 +19,9 @@ own "client" IP, poisoning rate-limits, bot-detection, audit logs, and blocklist
 
 ```
 real-ip/
-├── spec/     language-neutral algorithm + conformance vectors (realip-v1.json)
+├── spec/     language-neutral algorithm + conformance vectors
+│             (realip-v1.json + cdn-v1.json)
+├── docs/     nginx.md — real-IP behind each CDN + direct/own-LB
 ├── node/     @argus-lib/real-ip  (TypeScript reference)
 ├── python/   zero-dependency port
 ├── go/       zero-dependency port
@@ -44,6 +46,29 @@ real-ip/
 | `trustedProxies` | `["127.0.0.0/8","::1/128"]` (loopback only — **fail closed**) |
 | `headerOrder` | `["x-forwarded-for","forwarded","x-real-ip"]` |
 | `demapIpv4` | `true` |
+| `cdn` | `[]` — `{name, header, ranges}`; a peer inside a CDN's ranges resolves from its header |
+
+## CDN edge vs direct connection
+
+`real-ip` tells the two apart by **range membership of the socket peer** (never by header
+presence, which is forgeable):
+
+- peer inside a configured **CDN** range → CDN edge → client IP from that CDN's header;
+- peer inside **`trustedProxies`** → your own proxy → trusted-hop walk;
+- neither → **direct** → the socket peer, headers ignored.
+
+```ts
+import { realIP, detectCdn, cdnHint } from "@argus-lib/real-ip";
+
+const cdn = [{ name: "cloudflare", header: "cf-connecting-ip", ranges: cloudflareRanges }];
+
+detectCdn(peer, headers, cdn);          // → { name, clientIp } | null   (authoritative)
+cdnHint(headers);                        // → "cloudflare" | null          (advisory, LOG ONLY)
+realIP(peer, headers, { trustedProxies: ["10.0.0.0/8"], cdn });
+```
+
+Full nginx configuration for Cloudflare / Fastly / CloudFront / Akamai / Azure / GCP — plus
+the direct and own-LB cases — is in **[`docs/nginx.md`](docs/nginx.md)**.
 
 ## Node quick start
 

@@ -6,12 +6,27 @@ use std::net::IpAddr;
 const DEFAULT_TRUSTED: &str = "127.0.0.0/8,::1/128";
 const DEFAULT_ORDER: &str = "x-forwarded-for,forwarded,x-real-ip";
 
+/// A known CDN: name, the client-IP header it sets, and its edge ranges.
+#[derive(Clone)]
+pub struct Cdn {
+    pub name: String,
+    pub header: String,
+    pub ranges: Vec<String>,
+}
+
+/// Result of `detect_cdn`.
+pub struct DetectedCdn {
+    pub name: String,
+    pub client_ip: Option<String>,
+}
+
 /// Configuration. Empty slices use defaults.
 #[derive(Default)]
 pub struct Options {
     pub trusted_proxies: Vec<String>,
     pub header_order: Vec<String>,
     pub demap_ipv4: Option<bool>,
+    pub cdn: Vec<Cdn>,
 }
 
 fn v4_octets_no_lead(s: &str) -> Option<[u8; 4]> {
@@ -246,6 +261,31 @@ fn extract_chain(name: &str, lh: &std::collections::HashMap<String, Vec<String>>
     out
 }
 
+fn first_csv(vals: &[String], demap: bool) -> Option<String> {
+    let v = vals.first()?;
+    let tok = v.split(',').next().unwrap_or("").trim();
+    normalize(tok, demap)
+}
+
+/// Authoritative: first configured CDN whose ranges contain the peer → {name, client_ip}.
+pub fn detect_cdn(remote_addr: &str, headers: &[(String, String)], cdn: &[Cdn], demap: bool) -> Option<DetectedCdn> {
+    if cdn.is_empty() {
+        return None;
+    }
+    let peer = normalize(remote_addr, demap)?;
+    let mut lh: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for (k, v) in headers {
+        lh.entry(k.to_lowercase()).or_default().push(v.clone());
+    }
+    for e in cdn {
+        if is_trusted(&peer, &e.ranges) {
+            let client_ip = lh.get(&e.header.to_lowercase()).and_then(|v| first_csv(v, demap));
+            return Some(DetectedCdn { name: e.name.clone(), client_ip });
+        }
+    }
+    None
+}
+
 /// Resolve the real client IP. Returns None when no valid IP can be determined.
 pub fn real_ip(remote_addr: &str, headers: &[(String, String)], o: &Options) -> Option<String> {
     let demap = o.demap_ipv4.unwrap_or(true);
@@ -261,12 +301,28 @@ pub fn real_ip(remote_addr: &str, headers: &[(String, String)], o: &Options) -> 
     };
 
     let peer = normalize(remote_addr, demap)?;
-    if !is_trusted(&peer, &trusted) {
-        return Some(peer);
-    }
     let mut lh: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for (k, v) in headers {
         lh.entry(k.to_lowercase()).or_default().push(v.clone());
+    }
+
+    // CDN edge path — peer inside a configured CDN's ranges: its header is authoritative.
+    for e in &o.cdn {
+        if is_trusted(&peer, &e.ranges) {
+            if let Some(client) = lh.get(&e.header.to_lowercase()).and_then(|v| first_csv(v, demap)) {
+                return Some(client);
+            }
+            break; // matched but header missing/invalid → fall through to the walk
+        }
+    }
+
+    // Direct / own-proxy path. CDN ranges count as trusted.
+    let mut trusted_all = trusted.clone();
+    for e in &o.cdn {
+        trusted_all.extend(e.ranges.iter().cloned());
+    }
+    if !is_trusted(&peer, &trusted_all) {
+        return Some(peer);
     }
     for name in &order {
         let chain = extract_chain(name, &lh, demap);
@@ -274,7 +330,7 @@ pub fn real_ip(remote_addr: &str, headers: &[(String, String)], o: &Options) -> 
             continue;
         }
         for ip in chain.iter().rev() {
-            if !is_trusted(ip, &trusted) {
+            if !is_trusted(ip, &trusted_all) {
                 return Some(ip.clone());
             }
         }

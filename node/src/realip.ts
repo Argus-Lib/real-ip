@@ -10,7 +10,18 @@ export interface RealIpOptions {
   headerOrder?: string[];
   /** Render IPv4-mapped IPv6 (::ffff:a.b.c.d) as IPv4. Default: true. */
   demapIpv4?: boolean;
-  /** Header values: single string or repeated lines. Keys case-insensitive. */
+  /**
+   * Known CDNs. When the socket peer is inside a CDN's `ranges`, that CDN's `header`
+   * is authoritative for the client IP (and its ranges count as trusted in the walk).
+   */
+  cdn?: CdnConfig[];
+}
+
+/** A known CDN: name, the client-IP header it sets, and its published edge ranges. */
+export interface CdnConfig {
+  name: string;
+  header: string;
+  ranges: string[];
 }
 
 const DEFAULT_TRUSTED = ["127.0.0.0/8", "::1/128"];
@@ -255,8 +266,60 @@ function extractChain(name: string, lh: Record<string, string[]>, demap: boolean
   return out;
 }
 
+/** header signatures for advisory CDN detection (never authoritative). */
+const CDN_SIGNATURES: Array<{ name: string; header: string; sig: string[] }> = [
+  { name: "cloudflare", header: "cf-connecting-ip", sig: ["cf-connecting-ip", "cf-ray"] },
+  { name: "cloudfront", header: "cloudfront-viewer-address", sig: ["x-amz-cf-id"] },
+  { name: "fastly", header: "fastly-client-ip", sig: ["fastly-client-ip"] },
+  { name: "akamai", header: "true-client-ip", sig: ["true-client-ip"] },
+  { name: "azure", header: "x-azure-clientip", sig: ["x-azure-clientip", "x-azure-ref"] },
+];
+
+interface DetectedCdn {
+  name: string;
+  clientIp: string | null;
+}
+
+/**
+ * Authoritative CDN detection: the first configured CDN whose `ranges` contain the
+ * socket peer. Its `header` is then the trusted client IP. `null` if none match
+ * (direct connection, or an unconfigured CDN).
+ */
+export function detectCdn(
+  remoteAddr: string,
+  headers: Record<string, string | string[] | undefined>,
+  cdn: CdnConfig[] | undefined,
+  demap = true,
+): DetectedCdn | null {
+  if (!cdn || cdn.length === 0) return null;
+  const peer = normalize(remoteAddr, demap);
+  if (!peer) return null;
+  const lh = lowerKeys(headers);
+  for (const entry of cdn) {
+    if (!isTrustedIp(peer, entry.ranges)) continue;
+    const raw = lh[entry.header];
+    const v = raw && raw.length ? raw[0]!.split(",")[0] : undefined;
+    return { name: entry.name, clientIp: v ? normalize(v, demap) : null };
+  }
+  return null;
+}
+
+/**
+ * ADVISORY only: the first known CDN whose signature header is present. For logging —
+ * headers are forgeable, so never make a trust decision on this. Use `detectCdn`.
+ */
+export function cdnHint(headers: Record<string, string | string[] | undefined>): string | null {
+  const lh = lowerKeys(headers);
+  for (const s of CDN_SIGNATURES) {
+    if (s.sig.some((h) => h in lh)) return s.name;
+  }
+  return null;
+}
+
 /**
  * Resolve the real client IP. See spec/README.md. Returns a canonical IP string or null.
+ * With a `cdn` config: a socket peer inside a CDN's ranges resolves from that CDN's
+ * header (authoritative); otherwise the trusted-proxy walk runs (CDN ranges trusted).
  */
 export function realIP(
   remoteAddr: string,
@@ -269,15 +332,33 @@ export function realIP(
 
   const peer = normalize(remoteAddr, demap);
   if (!peer) return null;
-  // Fail closed: if the socket peer isn't a trusted proxy, headers are untrustworthy.
-  if (!isTrustedIp(peer, trusted)) return peer;
-
   const lh = lowerKeys(headers);
+
+  // CDN edge path: a peer inside a configured CDN's ranges → that CDN's header wins.
+  if (opts.cdn && opts.cdn.length > 0) {
+    for (const entry of opts.cdn) {
+      if (isTrustedIp(peer, entry.ranges)) {
+        const raw = lh[entry.header];
+        const v = raw && raw.length ? raw[0]!.split(",")[0] : undefined;
+        const client = v ? normalize(v, demap) : null;
+        if (client) return client;
+        break; // CDN matched but header missing/invalid → fall through to the walk
+      }
+    }
+  }
+
+  // Direct / own-proxy path. CDN ranges count as trusted.
+  const cdnRanges = (opts.cdn ?? []).flatMap((c) => c.ranges);
+  const trustedAll = cdnRanges.length ? [...trusted, ...cdnRanges] : trusted;
+
+  // Fail closed: if the socket peer isn't a trusted proxy, headers are untrustworthy.
+  if (!isTrustedIp(peer, trustedAll)) return peer;
+
   for (const name of order) {
     const chain = extractChain(name, lh, demap);
     if (chain.length === 0) continue;
     for (let i = chain.length - 1; i >= 0; i--) {
-      if (!isTrustedIp(chain[i]!, trusted)) return chain[i]!;
+      if (!isTrustedIp(chain[i]!, trustedAll)) return chain[i]!;
     }
     return chain[0]!; // every hop internal → outermost is the best guess
   }

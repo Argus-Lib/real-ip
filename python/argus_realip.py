@@ -9,6 +9,15 @@ import re
 DEFAULT_TRUSTED = ["127.0.0.0/8", "::1/128"]
 DEFAULT_ORDER = ["x-forwarded-for", "forwarded", "x-real-ip"]
 
+# advisory CDN signatures: (name, client header, signature headers)
+CDN_SIGNATURES = [
+    ("cloudflare", "cf-connecting-ip", ["cf-connecting-ip", "cf-ray"]),
+    ("cloudfront", "cloudfront-viewer-address", ["x-amz-cf-id"]),
+    ("fastly", "fastly-client-ip", ["fastly-client-ip"]),
+    ("akamai", "true-client-ip", ["true-client-ip"]),
+    ("azure", "x-azure-clientip", ["x-azure-clientip", "x-azure-ref"]),
+]
+
 _OCTET = re.compile(r"^(0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])$")
 _HEX = re.compile(r"^[0-9a-fA-F]{1,4}$")
 _V4PORT = re.compile(r"^((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})$")
@@ -233,21 +242,60 @@ def _extract_chain(name, lh, demap):
     return out
 
 
-def real_ip(remote_addr, headers, trusted_proxies=None, header_order=None, demap_ipv4=True):
+def detect_cdn(remote_addr, headers, cdn, demap=True):
+    """Authoritative: first configured CDN whose ranges contain the peer → {name, client_ip}."""
+    if not cdn:
+        return None
+    peer = normalize(remote_addr, demap)
+    if peer is None:
+        return None
+    lh = _lower_keys(headers)
+    for entry in cdn:
+        if is_trusted_ip(peer, entry["ranges"]):
+            vals = lh.get(entry["header"].lower())
+            v = vals[0].split(",")[0] if vals else None
+            return {"name": entry["name"], "client_ip": normalize(v, demap) if v else None}
+    return None
+
+
+def cdn_hint(headers):
+    """ADVISORY only: first known CDN whose signature header is present (for logging)."""
+    lh = _lower_keys(headers)
+    for name, _header, sig in CDN_SIGNATURES:
+        if any(s in lh for s in sig):
+            return name
+    return None
+
+
+def real_ip(remote_addr, headers, trusted_proxies=None, header_order=None, demap_ipv4=True, cdn=None):
     trusted = DEFAULT_TRUSTED if trusted_proxies is None else trusted_proxies
     order = DEFAULT_ORDER if header_order is None else header_order
     peer = normalize(remote_addr, demap_ipv4)
     if peer is None:
         return None
-    if not is_trusted_ip(peer, trusted):
-        return peer
     lh = _lower_keys(headers)
+
+    # CDN edge path — peer inside a configured CDN's ranges: its header is authoritative.
+    if cdn:
+        for entry in cdn:
+            if is_trusted_ip(peer, entry["ranges"]):
+                vals = lh.get(entry["header"].lower())
+                v = vals[0].split(",")[0] if vals else None
+                client = normalize(v, demap_ipv4) if v else None
+                if client:
+                    return client
+                break  # matched but header missing/invalid → fall through to the walk
+
+    # Direct / own-proxy path. CDN ranges count as trusted.
+    trusted_all = list(trusted) + [r for c in (cdn or []) for r in c["ranges"]]
+    if not is_trusted_ip(peer, trusted_all):
+        return peer
     for name in order:
         chain = _extract_chain(name, lh, demap_ipv4)
         if not chain:
             continue
         for ip in reversed(chain):
-            if not is_trusted_ip(ip, trusted):
+            if not is_trusted_ip(ip, trusted_all):
                 return ip
         return chain[0]
     return peer

@@ -17,11 +17,19 @@ var (
 	reFor     = regexp.MustCompile(`(?i)for=(?:"([^"]*)"|([^;,\s]+))`)
 )
 
+// Cdn is a known CDN: name, the client-IP header it sets, and its edge ranges.
+type Cdn struct {
+	Name   string
+	Header string
+	Ranges []string
+}
+
 // Options configures resolution.
 type Options struct {
 	TrustedProxies []string // default: loopback only
 	HeaderOrder    []string // default: x-forwarded-for, forwarded, x-real-ip
 	DemapIPv4      *bool    // nil => true
+	Cdn            []Cdn    // known CDNs (range-gated authoritative headers)
 }
 
 var defaultTrusted = []string{"127.0.0.0/8", "::1/128"}
@@ -306,6 +314,44 @@ func extractChain(name string, lh map[string][]string, demap bool) []string {
 	return out
 }
 
+// DetectedCdn is the result of DetectCdn.
+type DetectedCdn struct {
+	Name     string
+	ClientIP string // "" when the CDN header was missing/invalid
+}
+
+// DetectCdn returns the first configured CDN whose ranges contain the socket peer, with
+// the client IP from that CDN's header. nil when no configured CDN owns the peer.
+func DetectCdn(remoteAddr string, headers map[string][]string, cdn []Cdn, demap bool) *DetectedCdn {
+	if len(cdn) == 0 {
+		return nil
+	}
+	peer := Normalize(remoteAddr, demap)
+	if peer == "" {
+		return nil
+	}
+	lh := map[string][]string{}
+	for k, v := range headers {
+		lh[strings.ToLower(k)] = v
+	}
+	for _, e := range cdn {
+		if !IsTrusted(peer, e.Ranges) {
+			continue
+		}
+		client := firstCsv(lh[strings.ToLower(e.Header)], demap)
+		return &DetectedCdn{Name: e.Name, ClientIP: client}
+	}
+	return nil
+}
+
+func firstCsv(vals []string, demap bool) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	tok := strings.Split(vals[0], ",")[0]
+	return Normalize(tok, demap)
+}
+
 // RealIP returns the resolved client IP, or "" if undeterminable.
 func RealIP(remoteAddr string, headers map[string][]string, o Options) string {
 	demap := true
@@ -324,12 +370,28 @@ func RealIP(remoteAddr string, headers map[string][]string, o Options) string {
 	if peer == "" {
 		return ""
 	}
-	if !IsTrusted(peer, trusted) {
-		return peer
-	}
 	lh := map[string][]string{}
 	for k, v := range headers {
 		lh[strings.ToLower(k)] = v
+	}
+
+	// CDN edge path — peer inside a configured CDN's ranges: its header is authoritative.
+	for _, e := range o.Cdn {
+		if IsTrusted(peer, e.Ranges) {
+			if client := firstCsv(lh[strings.ToLower(e.Header)], demap); client != "" {
+				return client
+			}
+			break // matched but header missing/invalid → fall through to the walk
+		}
+	}
+
+	// Direct / own-proxy path. CDN ranges count as trusted.
+	trustedAll := trusted
+	for _, e := range o.Cdn {
+		trustedAll = append(trustedAll, e.Ranges...)
+	}
+	if !IsTrusted(peer, trustedAll) {
+		return peer
 	}
 	for _, name := range order {
 		chain := extractChain(name, lh, demap)
@@ -337,7 +399,7 @@ func RealIP(remoteAddr string, headers map[string][]string, o Options) string {
 			continue
 		}
 		for i := len(chain) - 1; i >= 0; i-- {
-			if !IsTrusted(chain[i], trusted) {
+			if !IsTrusted(chain[i], trustedAll) {
 				return chain[i]
 			}
 		}

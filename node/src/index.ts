@@ -1,1 +1,9 @@
-export { realIP, normalize, isTrustedIp, type RealIpOptions } from "./realip.js";
+export {
+  realIP,
+  normalize,
+  isTrustedIp,
+  detectCdn,
+  cdnHint,
+  type RealIpOptions,
+  type CdnConfig,
+} from "./realip.js";

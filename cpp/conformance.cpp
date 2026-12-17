@@ -121,29 +121,61 @@ static std::vector<std::string> strs(const JVal& v) {
     return out;
 }
 
-int main(int argc, char** argv) {
-    std::string path = argc > 1 ? argv[1] : "../spec/vectors/realip-v1.json";
+static std::vector<JVal> load_cases(const std::string& path) {
     std::ifstream f(path);
-    if (!f) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return 2; }
+    if (!f) return {};
     std::stringstream ss;
     ss << f.rdbuf();
-    std::string src = ss.str();
-    JVal doc = Json(src).parse();
+    JVal doc = Json(ss.str()).parse();
+    return doc.at("cases").arr;
+}
+
+int main(int argc, char** argv) {
+    std::string path = argc > 1 ? argv[1] : "../spec/vectors/realip-v1.json";
+    std::vector<JVal> cases = load_cases(path);
+    // also load the sibling cdn-v1.json (same directory)
+    size_t slash = path.find_last_of('/');
+    std::string dir = slash == std::string::npos ? "" : path.substr(0, slash + 1);
+    std::string sib = dir + "cdn-v1.json";
+    if (sib != path) {
+        std::vector<JVal> more = load_cases(sib);
+        cases.insert(cases.end(), more.begin(), more.end());
+    }
+    if (cases.empty()) { std::fprintf(stderr, "no vectors at %s\n", path.c_str()); return 2; }
+
     int fail = 0;
-    for (const JVal& c : doc.at("cases").arr) {
+    for (const JVal& c : cases) {
         std::map<std::string, std::vector<std::string>> headers;
         for (const auto& kv : c.at("headers").obj) {
             if (kv.second.type == JVal::STR) headers[kv.first] = {kv.second.str};
             else if (kv.second.type == JVal::ARR) headers[kv.first] = strs(kv.second);
         }
         argus::realip::Options o;
+        std::vector<argus::realip::Cdn> cdn;
         if (c.has("config")) {
             const JVal& k = c.at("config");
             if (k.has("trusted_proxies")) o.trusted_proxies = strs(k.at("trusted_proxies"));
             if (k.has("header_order")) o.header_order = strs(k.at("header_order"));
             if (k.has("demap_ipv4") && k.at("demap_ipv4").type == JVal::BOOL) o.demap_ipv4 = k.at("demap_ipv4").b;
+            if (k.has("cdn")) {
+                for (const JVal& e : k.at("cdn").arr) {
+                    argus::realip::Cdn c2;
+                    c2.name = e.at("name").str;
+                    c2.header = e.at("header").str;
+                    c2.ranges = strs(e.at("ranges"));
+                    cdn.push_back(c2);
+                }
+                o.cdn = cdn;
+            }
         }
-        std::optional<std::string> got = argus::realip::real_ip(c.at("remoteAddr").str, headers, o);
+        bool demap = o.demap_ipv4.value_or(true);
+        std::optional<std::string> got;
+        if (c.at("detect").type == JVal::BOOL && c.at("detect").b) {
+            auto d = argus::realip::detect_cdn(c.at("remoteAddr").str, headers, cdn, demap);
+            if (d) got = d->name;
+        } else {
+            got = argus::realip::real_ip(c.at("remoteAddr").str, headers, o);
+        }
         std::optional<std::string> want;
         if (c.at("expect").type == JVal::STR) want = c.at("expect").str;
         if (got != want) {
@@ -154,6 +186,6 @@ int main(int argc, char** argv) {
         }
     }
     if (fail) { std::fprintf(stderr, "CPP: %d failed\n", fail); return 1; }
-    std::printf("CPP: all %zu vectors passed\n", doc.at("cases").arr.size());
+    std::printf("CPP: all %zu vectors passed\n", cases.size());
     return 0;
 }
