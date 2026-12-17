@@ -315,7 +315,7 @@ export function cdn(name: string, ranges: string[]): CdnConfig {
   return { name, header: known.header, ranges };
 }
 
-interface DetectedCdn {
+export interface DetectedCdn {
   name: string;
   clientIp: string | null;
 }
