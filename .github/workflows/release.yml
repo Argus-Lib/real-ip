@@ -1,0 +1,38 @@
+# Publishes @argus-lib/real-ip to npm by calling the org-level reusable workflow.
+#
+# Release a version:
+#   npm version 0.1.1 -m "release %s"   # bumps node/package.json
+#   git push --follow-tags              # pushing the v* tag triggers this
+#
+# Validate without publishing:
+#   gh workflow run release.yml -f dry_run=true
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Install + build + test, but do not publish
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write # npm provenance
+
+jobs:
+  npm-publish:
+    uses: Argus-Lib/.github/.github/workflows/npm-publish.yml@main
+    # Forwards ARGUS_LIB_NPM_TOKEN (org secret) → NODE_AUTH_TOKEN inside the template.
+    secrets: inherit
+    with:
+      # The publishable package lives in node/ (the repo also holds 7 other ports).
+      working-directory: "node"
+      node-version: "22"
+      build-command: "pnpm run build"
+      test-command: "pnpm run test"
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
