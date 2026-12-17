@@ -60,20 +60,34 @@ presence, which is forgeable):
 ```ts
 import { createResolver } from "@argus-lib/real-ip";
 
-// Once, at startup: loads the CDN ranges (fetch + cache), you just name the CDN.
-const realIp = await createResolver({ behind: "cloudflare", trustedProxies: ["10.0.0.0/8"] });
+// Once, at startup. `auto` = load every known CDN's ranges and detect the CDN for you —
+// no CDN name, no header, no ranges to write:
+const realIp = await createResolver({ auto: true, trustedProxies: ["10.0.0.0/8"] });
 
 // Per request — one call:
 const clientIp = realIp(req.socket.remoteAddress!, req.headers);
+```
 
-// Optional extras:
+That's the whole integration. `auto` is **safe**: the CDN is chosen by *range membership of the
+socket peer*, never by a header — so a forged `CF-Connecting-IP` from an address outside
+Cloudflare selects nothing and is ignored. Prefer to be explicit? `behind: "cloudflare"` names one
+CDN; `behind: { name, header, ranges }` is full control; an array mixes them.
+
+```ts
 realIp.detect(peer, headers);   // → { name, clientIp } | null   (authoritative)
 realIp.refresh();               // re-fetch ranges (TTL-guarded; refresh(true) to force)
 ```
 
-`behind` accepts a known **name** (`"cloudflare" | "fastly" | "cloudfront" | "akamai" | "azure"`),
-an explicit `{ name, header, ranges }` for anything else, or an array of either. The ranges are
-fetched from the vendor's published endpoint and cached (6h default). Fully offline / custom:
+### "Do I have to know/configure the CDN?"
+
+No. `createResolver({ auto: true })` fetches every known CDN's published ranges and detects the
+one in front from the peer's address — the developer does **not** name the CDN, write its header,
+or manage CIDRs. Ranges are refreshed automatically (6h TTL; call `refresh()` on a schedule to be
+tighter). If a vendor's range endpoint is unreachable, `auto` logs (via `onWarn`) and skips just
+that CDN; the rest still work.
+
+The lower-level `realIP(..., { cdn })` / `cdnHint()` forms remain for offline/edge runtimes and
+full manual control:
 
 ```ts
 import { realIP, detectCdn, cdnHint } from "@argus-lib/real-ip";
@@ -86,13 +100,12 @@ cdnHint(headers); // advisory, LOG ONLY
 
 | field | source | you write it? |
 |---|---|---|
-| `ranges` | fetched from the vendor's endpoint (`KNOWN_CDNS[name].rangesUrl`) and cached by `createResolver` | **no** (auto) |
+| which CDN | **detected** from the peer's range (`auto: true`) | **no** |
+| `ranges` | fetched from the vendor's endpoint and cached by the resolver | **no** (auto) |
 | `header` | fixed, vendor-published → from `KNOWN_CDNS` | **no** (auto) |
-| `behind` | which CDN is in front — you name it (`"cloudflare"`) | yes (one word) |
 
-`createResolver` is the recommended path; the `realIP(..., { cdn })` form is for full control or
-offline runtimes. For a provider with no published list (e.g. Akamai), pass `behind: { name, header,
-ranges }` with the ranges you trust. See [`docs/nginx.md`](docs/nginx.md) for the same model in nginx.
+For a provider with no published list (e.g. Akamai) or an offline runtime, pass
+`behind: { name, header, ranges }`. See [`docs/nginx.md`](docs/nginx.md) for the same model in nginx.
 
 Full nginx configuration for Cloudflare / Fastly / CloudFront / Akamai / Azure / GCP — plus
 the direct and own-LB cases — is in **[`docs/nginx.md`](docs/nginx.md)**.

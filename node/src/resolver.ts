@@ -98,8 +98,16 @@ export interface ResolverOptions extends Omit<RealIpOptions, "cdn"> {
    * Single value or array.
    */
   behind?: string | CdnConfig | Array<string | CdnConfig>;
+  /**
+   * Auto-detect: load every known CDN's ranges and treat a peer inside ANY of them as
+   * that CDN's edge — so you don't name the CDN at all. Safe: detection is by range
+   * membership (not headers), so a forged header can't select a CDN the peer isn't in.
+   */
+  auto?: boolean;
   /** fetch / cache controls for the known-name case. */
   ranges?: RangeOptions;
+  /** called (best-effort) when `auto` skips a CDN whose ranges couldn't be fetched. */
+  onWarn?: (message: string) => void;
 }
 
 export interface Resolver {
@@ -117,21 +125,47 @@ export interface Resolver {
 }
 
 /**
- * Build a resolver once (loads CDN ranges), then call it per request. The ergonomic entry point.
+ * Build a resolver once (loads CDN ranges), then call it per request — the ergonomic entry point.
+ *
+ *   await createResolver({ auto: true })                       // detect the CDN for you
+ *   await createResolver({ behind: "cloudflare" })             // or name it (one word)
+ *   await createResolver({ behind: { name, header, ranges } }) // or full control
  */
 export async function createResolver(options: ResolverOptions = {}): Promise<Resolver> {
-  const behind = options.behind === undefined ? [] : Array.isArray(options.behind) ? options.behind : [options.behind];
+  // `auto` = every known CDN that has a published ranges endpoint.
+  const autoNames = options.auto
+    ? Object.keys(KNOWN_CDNS).filter((n) => KNOWN_CDNS[n]!.rangesUrl)
+    : null;
+  const behind: Array<string | CdnConfig> = autoNames
+    ? autoNames
+    : options.behind === undefined
+      ? []
+      : Array.isArray(options.behind)
+        ? options.behind
+        : [options.behind];
 
-  const resolveOne = async (b: string | CdnConfig): Promise<CdnConfig> => {
-    if (typeof b === "string") {
-      const known = KNOWN_CDNS[b];
-      if (!known) throw new Error(`real-ip: unknown CDN '${b}'`);
-      return { name: b, header: known.header, ranges: await loadCdnRanges(b, options.ranges) };
+  const loadOne = async (b: string | CdnConfig, force: boolean): Promise<CdnConfig | null> => {
+    if (typeof b !== "string") return b; // explicit config, nothing to fetch
+    const known = KNOWN_CDNS[b];
+    if (!known) {
+      if (autoNames) return null;
+      throw new Error(`real-ip: unknown CDN '${b}'`);
     }
-    return b;
+    try {
+      return { name: b, header: known.header, ranges: await loadCdnRanges(b, { ...options.ranges, force }) };
+    } catch (e) {
+      // Under `auto`, a CDN we can't load simply isn't used — the rest still work.
+      if (autoNames) {
+        options.onWarn?.(`real-ip: auto skipped '${b}': ${(e as Error).message}`);
+        return null;
+      }
+      throw e;
+    }
   };
 
-  let cdnConfigs = await Promise.all(behind.map(resolveOne));
+  let cdnConfigs = (await Promise.all(behind.map((b) => loadOne(b, false)))).filter(
+    (c): c is CdnConfig => c !== null,
+  );
 
   const opts: RealIpOptions = {
     trustedProxies: options.trustedProxies,
@@ -144,12 +178,8 @@ export async function createResolver(options: ResolverOptions = {}): Promise<Res
   resolver.detect = (remoteAddr, headers) => detectCdn(remoteAddr, headers, cdnConfigs);
   Object.defineProperty(resolver, "cdn", { get: () => cdnConfigs });
   resolver.refresh = async (force = false) => {
-    cdnConfigs = await Promise.all(
-      behind.map(async (b) =>
-        typeof b === "string"
-          ? { name: b, header: KNOWN_CDNS[b]!.header, ranges: await loadCdnRanges(b, { ...options.ranges, force }) }
-          : b,
-      ),
+    cdnConfigs = (await Promise.all(behind.map((b) => loadOne(b, force)))).filter(
+      (c): c is CdnConfig => c !== null,
     );
     opts.cdn = cdnConfigs;
   };

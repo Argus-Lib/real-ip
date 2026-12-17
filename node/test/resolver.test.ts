@@ -54,4 +54,28 @@ describe("createResolver", () => {
     });
     expect(resolver("10.1.2.3", { "x-client-ip": "198.51.100.1" })).toBe("198.51.100.1");
   });
+
+  it("auto: detects the CDN by range, no naming, no header", async () => {
+    const byUrl: Record<string, string> = {
+      "cloudflare.com/ips-v4": "203.0.113.0/24\n",
+      "fastly.com/public-ip-list": JSON.stringify({ addresses: ["198.51.100.0/24"] }),
+      "ip-ranges.amazonaws.com": JSON.stringify({
+        prefixes: [{ service: "CLOUDFRONT", ip_prefix: "192.0.2.0/24" }],
+      }),
+      "microsoft.com": JSON.stringify({ values: [] }),
+    };
+    const fetchImpl = vi.fn(async (url: unknown) => {
+      const u = String(url);
+      for (const [k, v] of Object.entries(byUrl))
+        if (u.includes(k)) return { ok: true, status: 200, text: async () => v } as unknown as Response;
+      return { ok: false, status: 404, text: async () => "" } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const r = await createResolver({ auto: true, ranges: { fetchImpl } });
+    // peer inside fastly's range → fastly header wins, without ever naming "fastly"
+    expect(r("198.51.100.5", { "fastly-client-ip": "203.0.113.9" })).toBe("203.0.113.9");
+    expect(r.detect("203.0.113.10", {})?.name).toBe("cloudflare");
+    // direct: peer in no CDN range → the peer, header ignored
+    expect(r("192.0.2.55", { "cf-connecting-ip": "1.1.1.1" })).toBe("192.0.2.55");
+  });
 });
