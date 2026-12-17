@@ -86,6 +86,16 @@ or manage CIDRs. Ranges are refreshed automatically (6h TTL; call `refresh()` on
 tighter). If a vendor's range endpoint is unreachable, `auto` logs (via `onWarn`) and skips just
 that CDN; the rest still work.
 
+### Performance & updates (preload model)
+
+`createResolver` **preloads**: it fetches the ranges once at startup, so a per-request resolve is a
+pure in-memory lookup — **no network, no refresh on the hot path**. CDN ranges change only
+occasionally (a vendor publishes updates every few weeks at most), so re-loading more often is
+pointless latency. The cache TTL (default 6h) controls it: within the TTL nothing re-fetches; after
+it, the **next** `refresh()` (or the first load) re-fetches once. Call `refresh()` on a timer
+(e.g. daily) to be safe; on a fetch error it keeps the **previous** ranges rather than dropping the
+CDN. To force reload: `refresh(true)` (or `clearRangeCache()`).
+
 The lower-level `realIP(..., { cdn })` / `cdnHint()` forms remain for offline/edge runtimes and
 full manual control:
 

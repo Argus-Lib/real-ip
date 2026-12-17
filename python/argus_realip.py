@@ -4,19 +4,58 @@ Zero dependencies. Mirrors spec/README.md and the Node reference exactly (same
 canonicalization) so all ports agree byte-for-byte on ../spec/vectors/realip-v1.json.
 """
 
+import json
 import re
+import time
+import urllib.request
 
 DEFAULT_TRUSTED = ["127.0.0.0/8", "::1/128"]
 DEFAULT_ORDER = ["x-forwarded-for", "forwarded", "x-real-ip"]
 
-# advisory CDN signatures: (name, client header, signature headers)
-CDN_SIGNATURES = [
-    ("cloudflare", "cf-connecting-ip", ["cf-connecting-ip", "cf-ray"]),
-    ("cloudfront", "cloudfront-viewer-address", ["x-amz-cf-id"]),
-    ("fastly", "fastly-client-ip", ["fastly-client-ip"]),
-    ("akamai", "true-client-ip", ["true-client-ip"]),
-    ("azure", "x-azure-clientip", ["x-azure-clientip", "x-azure-ref"]),
-]
+# built-in CDN registry: fixed, vendor-published facts (header + ranges endpoint + format)
+KNOWN_CDNS = {
+    "cloudflare": {
+        "header": "cf-connecting-ip",
+        "signatures": ["cf-connecting-ip", "cf-ray"],
+        "ranges_url": "https://www.cloudflare.com/ips-v4",
+    },
+    "fastly": {
+        "header": "fastly-client-ip",
+        "signatures": ["fastly-client-ip"],
+        "ranges_url": "https://api.fastly.com/public-ip-list",
+    },
+    "cloudfront": {
+        "header": "cloudfront-viewer-address",
+        "signatures": ["x-amz-cf-id"],
+        "ranges_url": "https://ip-ranges.amazonaws.com/ip-ranges.json",
+    },
+    "akamai": {"header": "true-client-ip", "signatures": ["true-client-ip"], "ranges_url": ""},
+    "azure": {
+        "header": "x-azure-clientip",
+        "signatures": ["x-azure-clientip", "x-azure-ref"],
+        "ranges_url": "https://www.microsoft.com/en-us/download/details.aspx?id=56519",
+    },
+}
+
+
+def parse_cdn_ranges(name, text):
+    """Parse a fetched CDN range body into a CIDR list (per-CDN format; see spec/README.md)."""
+    if name == "fastly":
+        j = json.loads(text)
+        return list(j.get("addresses", [])) + list(j.get("ipv6_addresses", []))
+    if name == "cloudfront":
+        j = json.loads(text)
+        return [p["ip_prefix"] for p in j.get("prefixes", [])
+                if p.get("service") == "CLOUDFRONT" and p.get("ip_prefix")]
+    if name == "azure":
+        j = json.loads(text)
+        out = []
+        for v in j.get("values", []):
+            if "azurefrontdoor" in (v.get("name", "") or "").lower():
+                out += v.get("properties", {}).get("addressPrefixes", [])
+        return out
+    # cloudflare and any unknown name: whitespace/comma-separated list
+    return [s for s in re.split(r"[\s,]+", text) if s]
 
 _OCTET = re.compile(r"^(0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])$")
 _HEX = re.compile(r"^[0-9a-fA-F]{1,4}$")
@@ -261,10 +300,97 @@ def detect_cdn(remote_addr, headers, cdn, demap=True):
 def cdn_hint(headers):
     """ADVISORY only: first known CDN whose signature header is present (for logging)."""
     lh = _lower_keys(headers)
-    for name, _header, sig in CDN_SIGNATURES:
-        if any(s in lh for s in sig):
+    for name, info in KNOWN_CDNS.items():
+        if any(s in lh for s in info["signatures"]):
             return name
     return None
+
+
+_DEFAULT_TTL_MS = 6 * 3600 * 1000
+_RANGE_CACHE = {}
+
+
+def _http_get(url):
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return r.read().decode()
+
+
+def load_cdn_ranges(name, fetch=None, ttl_ms=_DEFAULT_TTL_MS, now=None, force=False):
+    """Fetch + cache a known CDN's edge ranges. Raises for unknown / no-endpoint CDNs."""
+    info = KNOWN_CDNS.get(name)
+    if not info:
+        raise ValueError("real-ip: unknown CDN '%s'" % name)
+    if not info["ranges_url"]:
+        raise ValueError("real-ip: '%s' has no published ranges endpoint" % name)
+    now_ms = (now or (lambda: int(time.time() * 1000)))()
+    hit = _RANGE_CACHE.get(name)
+    if hit and not force and hit[1] > now_ms:
+        return hit[0]
+    text = (fetch or _http_get)(info["ranges_url"])
+    ranges = parse_cdn_ranges(name, text)
+    _RANGE_CACHE[name] = (ranges, now_ms + ttl_ms)
+    return ranges
+
+
+def _resolve_one(b, fetch, ttl_ms, now, force, auto):
+    if isinstance(b, dict):
+        return b
+    info = KNOWN_CDNS.get(b)
+    if not info:
+        if auto:
+            return None
+        raise ValueError("real-ip: unknown CDN '%s'" % b)
+    try:
+        return {"name": b, "header": info["header"],
+                "ranges": load_cdn_ranges(b, fetch, ttl_ms, now, force)}
+    except Exception:
+        if auto:
+            return None
+        raise
+
+
+class Resolver:
+    """Configure once, call per request: resolve(peer, headers)."""
+
+    def __init__(self, cdns, opts, behind, fetch, ttl_ms, now):
+        self._cdns = cdns
+        self._opts = opts
+        self._behind = behind
+        self._fetch = fetch
+        self._ttl_ms = ttl_ms
+        self._now = now
+
+    def __call__(self, remote_addr, headers):
+        return real_ip(remote_addr, headers, cdn=self._cdns, **self._opts)
+
+    resolve = __call__
+
+    def detect(self, remote_addr, headers):
+        return detect_cdn(remote_addr, headers, self._cdns)
+
+    @property
+    def cdns(self):
+        return self._cdns
+
+    def refresh(self, force=False):
+        self._cdns = [c for c in (_resolve_one(b, self._fetch, self._ttl_ms, self._now, force, False)
+                                  for b in self._behind) if c]
+
+
+def create_resolver(behind=None, auto=False, trusted_proxies=None, header_order=None,
+                    demap_ipv4=True, fetch=None, ttl_ms=_DEFAULT_TTL_MS, now=None):
+    """Build a resolver. `auto=True` loads every known CDN and detects by peer range."""
+    if auto:
+        items = [n for n, i in KNOWN_CDNS.items() if i["ranges_url"]]
+    elif behind is None:
+        items = []
+    elif isinstance(behind, list):
+        items = behind
+    else:
+        items = [behind]
+    cdns = [c for c in (_resolve_one(b, fetch, ttl_ms, now, False, auto) for b in items) if c]
+    opts = {"trusted_proxies": trusted_proxies, "header_order": header_order, "demap_ipv4": demap_ipv4}
+    return Resolver(cdns, opts, items, fetch, ttl_ms, now)
 
 
 def real_ip(remote_addr, headers, trusted_proxies=None, header_order=None, demap_ipv4=True, cdn=None):

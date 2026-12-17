@@ -3,6 +3,9 @@
 
 use std::net::IpAddr;
 
+mod resolver;
+pub use resolver::{create_resolver, parse_cdn_ranges, Resolver, ResolverOptions, KNOWN_CDNS};
+
 const DEFAULT_TRUSTED: &str = "127.0.0.0/8,::1/128";
 const DEFAULT_ORDER: &str = "x-forwarded-for,forwarded,x-real-ip";
 

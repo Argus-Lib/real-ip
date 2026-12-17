@@ -100,13 +100,27 @@ public final class Conformance {
         String path = args.length > 0 ? args[0] : "../spec/vectors/realip-v1.json";
         List<Object> cases = new ArrayList<>(load(path));
         int slash = path.lastIndexOf('/');
-        String sib = (slash == -1 ? "" : path.substring(0, slash + 1)) + "cdn-v1.json";
-        if (!sib.equals(path)) {
-            try { cases.addAll(load(sib)); } catch (Exception ignore) { /* no sibling */ }
+        String dir = slash == -1 ? "" : path.substring(0, slash + 1);
+        for (String extra : new String[]{"cdn-v1.json", "cdn-ranges-v1.json"}) {
+            String sib = dir + extra;
+            if (!sib.equals(path)) {
+                try { cases.addAll(load(sib)); } catch (Exception ignore) { /* none */ }
+            }
         }
         int fail = 0;
         for (Object co : cases) {
             Map<String, Object> c = (Map<String, Object>) co;
+            // range-parser case: {cdn: "name", text: "...", expect: [...]}
+            if (c.get("cdn") instanceof String && c.get("text") instanceof String) {
+                List<String> got = Resolver.parseCdnRanges((String) c.get("cdn"), (String) c.get("text"));
+                Object w = c.get("expect");
+                List<String> want = w == null ? null : strList((List<Object>) w);
+                if (!got.equals(want)) {
+                    System.out.println("FAIL " + c.get("name") + ": " + got + " != " + want);
+                    fail++;
+                }
+                continue;
+            }
             Map<String, List<String>> headers = new LinkedHashMap<>();
             Map<String, Object> ho = (Map<String, Object>) c.get("headers");
             for (Map.Entry<String, Object> e : ho.entrySet()) {

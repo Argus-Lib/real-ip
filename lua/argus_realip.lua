@@ -9,6 +9,19 @@ local M = {}
 M.DEFAULT_TRUSTED = { "127.0.0.0/8", "::1/128" }
 M.DEFAULT_ORDER = { "x-forwarded-for", "forwarded", "x-real-ip" }
 
+-- built-in CDN registry: fixed, vendor-published facts (header + signatures + ranges url)
+M.KNOWN_CDNS = {
+  cloudflare = { header = "cf-connecting-ip", signatures = { "cf-connecting-ip", "cf-ray" },
+    ranges_url = "https://www.cloudflare.com/ips-v4" },
+  fastly = { header = "fastly-client-ip", signatures = { "fastly-client-ip" },
+    ranges_url = "https://api.fastly.com/public-ip-list" },
+  cloudfront = { header = "cloudfront-viewer-address", signatures = { "x-amz-cf-id" },
+    ranges_url = "https://ip-ranges.amazonaws.com/ip-ranges.json" },
+  akamai = { header = "true-client-ip", signatures = { "true-client-ip" }, ranges_url = "" },
+  azure = { header = "x-azure-clientip", signatures = { "x-azure-clientip", "x-azure-ref" },
+    ranges_url = "https://www.microsoft.com/en-us/download/details.aspx?id=56519" },
+}
+
 local function trim(s)
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -252,12 +265,167 @@ end
 -- ADVISORY only: first known CDN whose signature header is present (for logging).
 function M.cdn_hint(headers)
   local lh = lower_headers(headers)
-  for _, s in ipairs(CDN_SIGNATURES) do
-    for _, sig in ipairs(s[3]) do
-      if lh[sig] then return s[1] end
+  for name, info in pairs(M.KNOWN_CDNS) do
+    for _, sig in ipairs(info.signatures) do
+      if lh[sig] then return name end
     end
   end
   return nil
+end
+
+-- ---- resolver layer (parse ranges + configure-once resolver) ----
+
+-- tiny JSON decoder (objects/arrays/strings/numbers/bool/null)
+local function decode_json(str)
+  local i = 1
+  local function skip() while i <= #str and str:sub(i, i):match("%s") do i = i + 1 end end
+  local value
+  local function stringv()
+    i = i + 1
+    local buf = {}
+    while str:sub(i, i) ~= '"' do
+      local c = str:sub(i, i)
+      if c == "\\" then
+        i = i + 1
+        local e = str:sub(i, i)
+        local map = { n = "\n", t = "\t", r = "\r", ['"'] = '"', ["\\"] = "\\", ["/"] = "/" }
+        buf[#buf + 1] = map[e] or e
+      else
+        buf[#buf + 1] = c
+      end
+      i = i + 1
+    end
+    i = i + 1
+    return table.concat(buf)
+  end
+  local function obj()
+    local t = {}
+    i = i + 1; skip()
+    if str:sub(i, i) == "}" then i = i + 1; return t end
+    while true do
+      skip(); local k = stringv(); skip(); i = i + 1
+      t[k] = value(); skip()
+      local c = str:sub(i, i); i = i + 1
+      if c == "}" then break end
+    end
+    return t
+  end
+  local function arr()
+    local t = {}
+    i = i + 1; skip()
+    if str:sub(i, i) == "]" then i = i + 1; return t end
+    while true do
+      t[#t + 1] = value(); skip()
+      local c = str:sub(i, i); i = i + 1
+      if c == "]" then break end
+    end
+    return t
+  end
+  local function num()
+    local start = i
+    while i <= #str and str:sub(i, i):match("[-+.eE0-9]") do i = i + 1 end
+    return tonumber(str:sub(start, i - 1))
+  end
+  value = function()
+    skip()
+    local c = str:sub(i, i)
+    if c == "{" then return obj() end
+    if c == "[" then return arr() end
+    if c == '"' then return stringv() end
+    if c == "t" then i = i + 4; return true end
+    if c == "f" then i = i + 5; return false end
+    if c == "n" then i = i + 4; return nil end
+    return num()
+  end
+  return value()
+end
+
+--- Parse a fetched CDN range body into a CIDR list (per-CDN format).
+function M.parse_cdn_ranges(name, text)
+  local out = {}
+  if name == "fastly" or name == "cloudfront" or name == "azure" then
+    local j = decode_json(text)
+    if name == "fastly" then
+      for _, k in ipairs({ "addresses", "ipv6_addresses" }) do
+        for _, s in ipairs(j[k] or {}) do out[#out + 1] = s end
+      end
+    elseif name == "cloudfront" then
+      for _, p in ipairs(j.prefixes or {}) do
+        if p.service == "CLOUDFRONT" and p.ip_prefix then out[#out + 1] = p.ip_prefix end
+      end
+    else
+      for _, v in ipairs(j.values or {}) do
+        if v.name and v.name:lower():find("azurefrontdoor") then
+          for _, s in ipairs((v.properties or {}).addressPrefixes or {}) do out[#out + 1] = s end
+        end
+      end
+    end
+    return out
+  end
+  for s in text:gmatch("[^%s,]+") do out[#out + 1] = s end
+  return out
+end
+
+M._range_cache = {}
+
+--- Fetch (+ cache, TTL) a known CDN's edge ranges. `fetch(url)` -> body is required.
+function M.load_cdn_ranges(name, fetch, ttl_ms, now, force)
+  local info = M.KNOWN_CDNS[name]
+  if not info then error("real-ip: unknown CDN '" .. name .. "'") end
+  if info.ranges_url == "" then error("real-ip: '" .. name .. "' has no published ranges endpoint") end
+  local now_ms = now and now() or 0
+  local hit = M._range_cache[name]
+  if hit and not force and hit[2] > now_ms then return hit[1] end
+  local body = fetch(info.ranges_url)
+  local ranges = M.parse_cdn_ranges(name, body)
+  M._range_cache[name] = { ranges, now_ms + (ttl_ms or 21600000) }
+  return ranges
+end
+
+--- Configure once, call per request. opts: {auto, behind, trusted_proxies, header_order, demap_ipv4}
+--- `fetch(url)` is required (no HTTP client in pure Lua).
+function M.create_resolver(opts, fetch)
+  opts = opts or {}
+  local names = {}
+  if opts.auto then
+    for name, info in pairs(M.KNOWN_CDNS) do
+      if info.ranges_url ~= "" then names[#names + 1] = name end
+    end
+    table.sort(names)
+  elseif opts.behind then
+    names = type(opts.behind) == "table" and opts.behind or { opts.behind }
+  end
+  local cdns = {}
+  for _, n in ipairs(names) do
+    local info = M.KNOWN_CDNS[n]
+    if info then
+      local ok, ranges = pcall(M.load_cdn_ranges, n, fetch, opts.ttl_ms, opts.now, false)
+      if ok then cdns[#cdns + 1] = { name = n, header = info.header, ranges = ranges } end
+    end
+  end
+  local resolver = {}
+  resolver.cdns = cdns
+  function resolver.resolve(remote_addr, headers)
+    return M.real_ip(remote_addr, headers, {
+      trusted_proxies = opts.trusted_proxies, header_order = opts.header_order,
+      demap_ipv4 = opts.demap_ipv4, cdn = resolver.cdns,
+    })
+  end
+  function resolver.detect(remote_addr, headers)
+    return M.detect_cdn(remote_addr, headers, resolver.cdns)
+  end
+  function resolver.refresh(force)
+    for _, n in ipairs(names) do
+      local info = M.KNOWN_CDNS[n]
+      local ok, ranges = pcall(M.load_cdn_ranges, n, fetch, opts.ttl_ms, opts.now, force)
+      if ok then
+        for _, c in ipairs(resolver.cdns) do
+          if c.name == n then c.ranges = ranges end
+        end
+      end
+    end
+  end
+  return resolver
 end
 
 local function for_tokens(value)

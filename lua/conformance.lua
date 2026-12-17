@@ -99,11 +99,13 @@ end
 
 local dir = path:match("^(.*/)") or ""
 local cases = load_cases(path)
--- also load the sibling cdn-v1.json
-local sib = dir .. "cdn-v1.json"
-if sib ~= path then
-    local ok, more = pcall(load_cases, sib)
-    if ok then for _, c in ipairs(more) do cases[#cases + 1] = c end end
+-- also load the sibling cdn-v1.json + cdn-ranges-v1.json
+for _, extra in ipairs({ "cdn-v1.json", "cdn-ranges-v1.json" }) do
+    local sib = dir .. extra
+    if sib ~= path then
+        local ok, more = pcall(load_cases, sib)
+        if ok then for _, c in ipairs(more) do cases[#cases + 1] = c end end
+    end
 end
 
 local function strlist(a)
@@ -122,7 +124,9 @@ for _, c in ipairs(cases) do
     end
   end
   local got
-  if c.detect then
+  if c.cdn and c.text then
+    got = ri.parse_cdn_ranges(c.cdn, c.text)
+  elseif c.detect then
     local d = ri.detect_cdn(c.remoteAddr, c.headers, cdn)
     got = d and d.name or nil
   else
@@ -134,6 +138,12 @@ for _, c in ipairs(cases) do
     got = ri.real_ip(c.remoteAddr, c.headers, opts)
   end
   local want = c.expect -- JSON null decodes to Lua nil (absent)
+  if got ~= want then
+    if type(got) == "table" and type(want) == "table" then
+      got = table.concat(got, ",")
+      want = table.concat(want, ",")
+    end
+  end
   if got ~= want then
     print(string.format("FAIL %s: got %s want %s", c.name, tostring(got), tostring(want)))
     fail = fail + 1

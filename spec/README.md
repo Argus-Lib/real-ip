@@ -103,6 +103,39 @@ Cloudflare `https://www.cloudflare.com/ips-v4`/`ips-v6`, Fastly
 `https://ip-ranges.amazonaws.com/ip-ranges.json` (`service == CLOUDFRONT`), Azure
 `ServiceTags_Public_*.json` (`AzureFrontDoor.*`). nginx equivalents: see [`docs/nginx.md`](../docs/nginx.md).
 
+## Resolver & range loading (the ergonomic layer)
+
+Most ports ship a `createResolver` that hides range management — configure once, call per request:
+
+```
+resolver = createResolver({ auto: true, trusted_proxies: [...] })   # per-language idiom
+ip = resolver.resolve(peer, headers)
+resolver.refresh()          # re-fetch (TTL-cached; refresh(force) to force)
+```
+
+- **`auto: true`** — load every known CDN's ranges and detect the one in front by the **peer's**
+  range membership (never by header). The caller names no CDN, writes no header/CIDRs. Safe: a
+  forged header from an out-of-range peer selects nothing.
+- **`behind`** — `"cloudflare"` (a known name) or a `{name,header,ranges}` literal, or an array.
+- Where the language has a stdlib HTTP client (node/python/go/php/java) the fetcher defaults to it;
+  rust/cpp/lua take an injected `fetch`. All accept an injected fetcher (tests / offline).
+
+### Registry (`KNOWN_CDNS`)
+
+| name | header | ranges_url | `parse_cdn_ranges` format |
+|---|---|---|---|
+| cloudflare | `cf-connecting-ip` | `https://www.cloudflare.com/ips-v4` | whitespace/comma CIDR list |
+| fastly | `fastly-client-ip` | `https://api.fastly.com/public-ip-list` | JSON `{addresses[], ipv6_addresses[]}` |
+| cloudfront | `cloudfront-viewer-address` | `https://ip-ranges.amazonaws.com/ip-ranges.json` | JSON, keep `service=="CLOUDFRONT"` |
+| azure | `x-azure-clientip` | (ServiceTags_Public_*.json) | JSON, keep `name` starting `AzureFrontDoor` |
+| akamai | `true-client-ip` | — (none) | no published list → pass ranges explicitly |
+
+### `parse_cdn_ranges(name, text) → CIDR[]`
+
+Pure: a fetched body → CIDR list, per the format column. Conformance in
+[`vectors/cdn-ranges-v1.json`](vectors/cdn-ranges-v1.json). Unknown name → treat `text` as a
+whitespace/comma list.
+
 ## Canonicalization (`normalize` → string | null)
 
 Byte-identical output is REQUIRED. Steps:

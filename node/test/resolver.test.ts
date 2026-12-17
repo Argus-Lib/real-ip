@@ -1,5 +1,23 @@
-import { describe, expect, it, vi } from "vitest";
-import { createResolver, loadCdnRanges } from "../src/resolver.js";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { clearRangeCache, createResolver, loadCdnRanges, parseCdnRanges } from "../src/resolver.js";
+
+beforeEach(() => clearRangeCache());
+
+const here = dirname(fileURLToPath(import.meta.url));
+const RANGE_CASES = JSON.parse(
+  readFileSync(join(here, "../../spec/vectors/cdn-ranges-v1.json"), "utf8"),
+).cases as Array<{ name: string; cdn: string; text: string; expect: string[] }>;
+
+describe("parseCdnRanges conformance", () => {
+  for (const c of RANGE_CASES) {
+    it(c.name, () => {
+      expect(parseCdnRanges(c.cdn, c.text)).toEqual(c.expect);
+    });
+  }
+});
 
 // A fake CDN range endpoint (Cloudflare-style newline list).
 const CF_TEXT = "203.0.113.0/24\n2001:db8:cf::/48\n";
@@ -77,5 +95,19 @@ describe("createResolver", () => {
     expect(r.detect("203.0.113.10", {})?.name).toBe("cloudflare");
     // direct: peer in no CDN range → the peer, header ignored
     expect(r("192.0.2.55", { "cf-connecting-ip": "1.1.1.1" })).toBe("192.0.2.55");
+  });
+
+  it("refresh keeps previous ranges when a fetch fails (stale-on-error)", async () => {
+    let ok = true;
+    const fetchImpl = vi.fn(async () => ({
+      ok,
+      status: ok ? 200 : 500,
+      text: async () => "203.0.113.0/24\n",
+    })) as unknown as typeof fetch;
+    const r = await createResolver({ behind: "cloudflare", ranges: { fetchImpl } });
+    expect(r.cdn[0]?.ranges).toEqual(["203.0.113.0/24"]);
+    ok = false;
+    await r.refresh(true); // fetch now fails → keep the good ranges
+    expect(r.cdn[0]?.ranges).toEqual(["203.0.113.0/24"]);
   });
 });

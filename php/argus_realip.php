@@ -7,14 +7,64 @@
 const DEFAULT_TRUSTED = ['127.0.0.0/8', '::1/128'];
 const DEFAULT_ORDER = ['x-forwarded-for', 'forwarded', 'x-real-ip'];
 
-// advisory CDN signatures: [name, client header, [signature headers]]
-const CDN_SIGNATURES = [
-    ['cloudflare', 'cf-connecting-ip', ['cf-connecting-ip', 'cf-ray']],
-    ['cloudfront', 'cloudfront-viewer-address', ['x-amz-cf-id']],
-    ['fastly', 'fastly-client-ip', ['fastly-client-ip']],
-    ['akamai', 'true-client-ip', ['true-client-ip']],
-    ['azure', 'x-azure-clientip', ['x-azure-clientip', 'x-azure-ref']],
+// built-in CDN registry: fixed, vendor-published facts (header + signatures + ranges endpoint)
+const KNOWN_CDNS = [
+    'cloudflare' => [
+        'header' => 'cf-connecting-ip',
+        'signatures' => ['cf-connecting-ip', 'cf-ray'],
+        'ranges_url' => 'https://www.cloudflare.com/ips-v4',
+    ],
+    'fastly' => [
+        'header' => 'fastly-client-ip',
+        'signatures' => ['fastly-client-ip'],
+        'ranges_url' => 'https://api.fastly.com/public-ip-list',
+    ],
+    'cloudfront' => [
+        'header' => 'cloudfront-viewer-address',
+        'signatures' => ['x-amz-cf-id'],
+        'ranges_url' => 'https://ip-ranges.amazonaws.com/ip-ranges.json',
+    ],
+    'akamai' => [
+        'header' => 'true-client-ip',
+        'signatures' => ['true-client-ip'],
+        'ranges_url' => '',
+    ],
+    'azure' => [
+        'header' => 'x-azure-clientip',
+        'signatures' => ['x-azure-clientip', 'x-azure-ref'],
+        'ranges_url' => 'https://www.microsoft.com/en-us/download/details.aspx?id=56519',
+    ],
 ];
+
+/** Parse a fetched CDN range body into a CIDR list (per-CDN format; see spec/README.md). */
+function parse_cdn_ranges(string $name, string $text): array {
+    if ($name === 'fastly') {
+        $j = json_decode($text, true);
+        return array_merge($j['addresses'] ?? [], $j['ipv6_addresses'] ?? []);
+    }
+    if ($name === 'cloudfront') {
+        $j = json_decode($text, true);
+        $out = [];
+        foreach ($j['prefixes'] ?? [] as $p) {
+            if (($p['service'] ?? '') === 'CLOUDFRONT' && !empty($p['ip_prefix'])) {
+                $out[] = $p['ip_prefix'];
+            }
+        }
+        return $out;
+    }
+    if ($name === 'azure') {
+        $j = json_decode($text, true);
+        $out = [];
+        foreach ($j['values'] ?? [] as $v) {
+            if (stripos($v['name'] ?? '', 'azurefrontdoor') !== false) {
+                $out = array_merge($out, $v['properties']['addressPrefixes'] ?? []);
+            }
+        }
+        return $out;
+    }
+    // cloudflare + unknown: whitespace/comma list
+    return array_values(array_filter(preg_split('/[\s,]+/', $text), fn ($s) => $s !== ''));
+}
 
 function parse_v4(string $s): ?array {
     $parts = explode('.', $s);
@@ -305,10 +355,10 @@ function detect_cdn(string $remoteAddr, array $headers, ?array $cdn, bool $demap
 /** ADVISORY only: first known CDN whose signature header is present (for logging). */
 function cdn_hint(array $headers): ?string {
     $lh = lower_headers($headers);
-    foreach (CDN_SIGNATURES as $s) {
-        foreach ($s[2] as $sig) {
+    foreach (KNOWN_CDNS as $name => $info) {
+        foreach ($info['signatures'] as $sig) {
             if (array_key_exists($sig, $lh)) {
-                return $s[0];
+                return $name;
             }
         }
     }
@@ -359,4 +409,120 @@ function real_ip(string $remoteAddr, array $headers, array $opts = []): ?string 
         return $chain[0];
     }
     return $peer;
+}
+
+/** Default fetcher (URL body). Override by passing a `fetch` callable. */
+function _http_get(string $url): string {
+    return (string) file_get_contents($url);
+}
+
+/** Fetch + cache a known CDN's edge ranges (TTL). */
+function load_cdn_ranges(string $name, ?callable $fetch = null, int $ttl_ms = 21600000, ?callable $now = null, bool $force = false): array {
+    static $cache = [];
+    $info = KNOWN_CDNS[$name] ?? null;
+    if (!$info) {
+        throw new Exception("real-ip: unknown CDN '$name'");
+    }
+    if ($info['ranges_url'] === '') {
+        throw new Exception("real-ip: '$name' has no published ranges endpoint");
+    }
+    $now_ms = $now ? $now() : (int) (microtime(true) * 1000);
+    if (!$force && isset($cache[$name]) && $cache[$name][1] > $now_ms) {
+        return $cache[$name][0];
+    }
+    $text = ($fetch ?? '_http_get')($info['ranges_url']);
+    $ranges = parse_cdn_ranges($name, $text);
+    $cache[$name] = [$ranges, $now_ms + $ttl_ms];
+    return $ranges;
+}
+
+function _resolve_one($b, ?callable $fetch, int $ttl, ?callable $now, bool $force, bool $auto): ?array {
+    if (is_array($b)) {
+        return $b;
+    }
+    if (!isset(KNOWN_CDNS[$b])) {
+        if ($auto) {
+            return null;
+        }
+        throw new Exception("real-ip: unknown CDN '$b'");
+    }
+    try {
+        return ['name' => $b, 'header' => KNOWN_CDNS[$b]['header'], 'ranges' => load_cdn_ranges($b, $fetch, $ttl, $now, $force)];
+    } catch (Throwable $e) {
+        if ($auto) {
+            return null;
+        }
+        throw $e;
+    }
+}
+
+/** Configure once, call per request. */
+class ArgusResolver {
+    public function __construct(
+        private array $cdns,
+        private array $opts,
+        private array $behind,
+        private $fetch,
+        private int $ttl,
+        private $now
+    ) {}
+
+    public function resolve(string $remoteAddr, array $headers): ?string {
+        return real_ip($remoteAddr, $headers, $this->opts + ['cdn' => $this->cdns]);
+    }
+    public function __invoke(string $remoteAddr, array $headers): ?string {
+        return $this->resolve($remoteAddr, $headers);
+    }
+    public function detect(string $remoteAddr, array $headers): ?array {
+        return detect_cdn($remoteAddr, $headers, $this->cdns);
+    }
+    public function cdns(): array {
+        return $this->cdns;
+    }
+    public function refresh(bool $force = false): void {
+        $cdns = [];
+        foreach ($this->behind as $b) {
+            $c = _resolve_one($b, $this->fetch, $this->ttl, $this->now, $force, false);
+            if ($c) {
+                $cdns[] = $c;
+            }
+        }
+        $this->cdns = $cdns;
+        $this->opts['cdn'] = $cdns;
+    }
+}
+
+/**
+ * Build a resolver. `auto=true` loads every known CDN's ranges and detects the CDN by
+ * the peer's range (you name nothing). Pass `fetch` to inject a fetcher / go offline.
+ */
+function create_resolver(array $o = []): ArgusResolver {
+    $auto = $o['auto'] ?? false;
+    if ($auto) {
+        $items = [];
+        foreach (KNOWN_CDNS as $name => $info) {
+            if ($info['ranges_url'] !== '') {
+                $items[] = $name;
+            }
+        }
+    } elseif (isset($o['behind'])) {
+        $items = is_array($o['behind']) ? $o['behind'] : [$o['behind']];
+    } else {
+        $items = [];
+    }
+    $fetch = $o['fetch'] ?? null;
+    $ttl = $o['ttl_ms'] ?? 21600000;
+    $now = $o['now'] ?? null;
+    $cdns = [];
+    foreach ($items as $b) {
+        $c = _resolve_one($b, $fetch, $ttl, $now, false, $auto);
+        if ($c) {
+            $cdns[] = $c;
+        }
+    }
+    $opts = [];
+    if (isset($o['trusted_proxies'])) { $opts['trusted_proxies'] = $o['trusted_proxies']; }
+    if (isset($o['header_order'])) { $opts['header_order'] = $o['header_order']; }
+    if (isset($o['demap_ipv4'])) { $opts['demap_ipv4'] = $o['demap_ipv4']; }
+    return new ArgusResolver($cdns, $opts, $items, $fetch, $ttl, $now);
 }

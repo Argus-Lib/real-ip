@@ -32,7 +32,13 @@ interface CacheEntry {
 const CACHE = new Map<string, CacheEntry>();
 const DEFAULT_TTL = 6 * 3600_000;
 
-function parseRanges(name: string, text: string): string[] {
+/** Clear the in-memory range cache (tests / forced reload). */
+export function clearRangeCache(): void {
+  CACHE.clear();
+}
+
+/** Parse a fetched CDN range body into a CIDR list (per-CDN format; see spec/README.md). */
+export function parseCdnRanges(name: string, text: string): string[] {
   const clean = (a: string[]) => a.map((s) => s.trim()).filter(Boolean);
   switch (name) {
     case "cloudflare":
@@ -87,7 +93,7 @@ export async function loadCdnRanges(name: string, opts: RangeOptions = {}): Prom
   const doFetch = opts.fetchImpl ?? ((...a: Parameters<typeof fetch>) => globalThis.fetch(...a));
   const res = await doFetch(known.rangesUrl);
   if (!res.ok) throw new Error(`real-ip: fetching ${name} ranges failed (${res.status})`);
-  const ranges = parseRanges(name, await res.text());
+  const ranges = parseCdnRanges(name, await res.text());
   CACHE.set(name, { ranges, expires: now + (opts.ttlMs ?? DEFAULT_TTL) });
   return ranges;
 }
@@ -174,13 +180,24 @@ export async function createResolver(options: ResolverOptions = {}): Promise<Res
     cdn: cdnConfigs,
   };
 
+  const nameOf = (b: string | CdnConfig) => (typeof b === "string" ? b : b.name);
+
   const resolver = ((remoteAddr, headers) => realIP(remoteAddr, headers, opts)) as Resolver;
   resolver.detect = (remoteAddr, headers) => detectCdn(remoteAddr, headers, cdnConfigs);
   Object.defineProperty(resolver, "cdn", { get: () => cdnConfigs });
   resolver.refresh = async (force = false) => {
-    cdnConfigs = (await Promise.all(behind.map((b) => loadOne(b, force)))).filter(
-      (c): c is CdnConfig => c !== null,
+    const next = await Promise.all(
+      behind.map(async (b) => {
+        const stale = cdnConfigs.find((x) => x.name === nameOf(b)) ?? null;
+        try {
+          // stale-on-error: a failed refetch keeps the PREVIOUS ranges rather than dropping the CDN.
+          return (await loadOne(b, force)) ?? stale;
+        } catch {
+          return stale;
+        }
+      }),
     );
+    cdnConfigs = next.filter((c): c is CdnConfig => c !== null);
     opts.cdn = cdnConfigs;
   };
   return resolver;

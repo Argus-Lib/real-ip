@@ -13,6 +13,8 @@ export {
 export {
   createResolver,
   loadCdnRanges,
+  parseCdnRanges,
+  clearRangeCache,
   type Resolver,
   type ResolverOptions,
   type RangeOptions,

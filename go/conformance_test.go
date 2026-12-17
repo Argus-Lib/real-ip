@@ -2,7 +2,9 @@ package realip
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -92,5 +94,52 @@ func TestVectors(t *testing.T) {
 		if got != want {
 			t.Errorf("%s: got %q want %q", c.Name, got, want)
 		}
+	}
+}
+
+type rangeVec struct {
+	Name   string   `json:"name"`
+	Cdn    string   `json:"cdn"`
+	Text   string   `json:"text"`
+	Expect []string `json:"expect"`
+}
+
+func TestRangeVectors(t *testing.T) {
+	b, err := os.ReadFile("../spec/vectors/cdn-ranges-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Cases []rangeVec `json:"cases"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range doc.Cases {
+		got, err := ParseCdnRanges(c.Cdn, c.Text)
+		if err != nil {
+			t.Errorf("%s: %v", c.Name, err)
+			continue
+		}
+		if strings.Join(got, ",") != strings.Join(c.Expect, ",") {
+			t.Errorf("%s: got %v want %v", c.Name, got, c.Expect)
+		}
+	}
+}
+
+func TestResolverAuto(t *testing.T) {
+	vis := "203.0.113.0/24\n2001:db8:cf::/48\n"
+	r, err := NewResolver(ResolverOptions{
+		Auto:  true,
+		Fetch: func(url string) (string, error) { if strings.Contains(url, "cloudflare") { return vis, nil }; return "", fmt.Errorf("skip") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Resolve("203.0.113.10", map[string][]string{"cf-connecting-ip": {"192.0.2.7"}}); got != "192.0.2.7" {
+		t.Errorf("cdn edge: got %q", got)
+	}
+	if got := r.Resolve("192.0.2.55", map[string][]string{"cf-connecting-ip": {"10.0.0.1"}}); got != "192.0.2.55" {
+		t.Errorf("direct: got %q", got)
 	}
 }

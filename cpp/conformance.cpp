@@ -1,5 +1,6 @@
-// Conformance harness: minimal JSON reader + replay ../spec/vectors/realip-v1.json.
+// Conformance harness: minimal JSON reader + replay ../spec/vectors/*.json.
 #include "argus/realip.hpp"
+#include "argus/resolver.hpp"
 
 #include <cctype>
 #include <cstdio>
@@ -133,18 +134,29 @@ static std::vector<JVal> load_cases(const std::string& path) {
 int main(int argc, char** argv) {
     std::string path = argc > 1 ? argv[1] : "../spec/vectors/realip-v1.json";
     std::vector<JVal> cases = load_cases(path);
-    // also load the sibling cdn-v1.json (same directory)
     size_t slash = path.find_last_of('/');
     std::string dir = slash == std::string::npos ? "" : path.substr(0, slash + 1);
-    std::string sib = dir + "cdn-v1.json";
-    if (sib != path) {
-        std::vector<JVal> more = load_cases(sib);
-        cases.insert(cases.end(), more.begin(), more.end());
+    for (const char* extra : {"cdn-v1.json", "cdn-ranges-v1.json"}) {
+        std::string sib = dir + extra;
+        if (sib != path) {
+            std::vector<JVal> more = load_cases(sib);
+            cases.insert(cases.end(), more.begin(), more.end());
+        }
     }
     if (cases.empty()) { std::fprintf(stderr, "no vectors at %s\n", path.c_str()); return 2; }
 
     int fail = 0;
     for (const JVal& c : cases) {
+        // range-parser case: has a `cdn` + `text`
+        if (c.at("cdn").type == JVal::STR && c.at("text").type == JVal::STR) {
+            auto got = argus::realip::parse_cdn_ranges(c.at("cdn").str, c.at("text").str);
+            auto want = strs(c.at("expect"));
+            if (got != want) {
+                std::printf("FAIL %s: range parse mismatch\n", c.at("name").str.c_str());
+                ++fail;
+            }
+            continue;
+        }
         std::map<std::string, std::vector<std::string>> headers;
         for (const auto& kv : c.at("headers").obj) {
             if (kv.second.type == JVal::STR) headers[kv.first] = {kv.second.str};
@@ -185,6 +197,19 @@ int main(int argc, char** argv) {
             ++fail;
         }
     }
+
+    // offline resolver self-check (stubbed fetch)
+    argus::realip::ResolverOptions ro;
+    ro.auto_detect = true;
+    std::string cf = "203.0.113.0/24\n2001:db8:cf::/48\n";
+    auto r = argus::realip::create_resolver(ro, [&](const std::string& url) -> std::optional<std::string> {
+        return url.find("cloudflare") != std::string::npos ? std::optional<std::string>(cf) : std::nullopt;
+    });
+    std::map<std::string, std::vector<std::string>> h = {{"cf-connecting-ip", {"192.0.2.7"}}};
+    if (r.resolve("203.0.113.10", h) != std::optional<std::string>("192.0.2.7")) { std::printf("FAIL resolver edge\n"); ++fail; }
+    std::map<std::string, std::vector<std::string>> h2 = {{"cf-connecting-ip", {"10.0.0.1"}}};
+    if (r.resolve("192.0.2.55", h2) != std::optional<std::string>("192.0.2.55")) { std::printf("FAIL resolver direct\n"); ++fail; }
+
     if (fail) { std::fprintf(stderr, "CPP: %d failed\n", fail); return 1; }
     std::printf("CPP: all %zu vectors passed\n", cases.size());
     return 0;

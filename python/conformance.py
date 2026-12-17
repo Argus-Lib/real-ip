@@ -6,15 +6,16 @@ import json
 import os
 import sys
 
-from argus_realip import cdn_hint, detect_cdn, real_ip
+from argus_realip import cdn_hint, create_resolver, detect_cdn, parse_cdn_ranges, real_ip
 
 
 def load_cases(path):
     here = os.path.dirname(os.path.abspath(path))
     files = [path]
-    sib = os.path.join(here, "cdn-v1.json")
-    if os.path.abspath(sib) != os.path.abspath(path) and os.path.exists(sib):
-        files.append(sib)
+    for extra in ("cdn-v1.json", "cdn-ranges-v1.json"):
+        sib = os.path.join(here, extra)
+        if os.path.abspath(sib) != os.path.abspath(path) and os.path.exists(sib):
+            files.append(sib)
     cases = []
     for f in files:
         with open(f) as fh:
@@ -29,7 +30,9 @@ def main():
     for c in cases:
         k = c.get("config") or {}
         cdn = k.get("cdn")
-        if c.get("detect"):
+        if c.get("cdn") and "text" in c:  # range-parser case
+            got = parse_cdn_ranges(c["cdn"], c["text"])
+        elif c.get("detect"):
             d = detect_cdn(c["remoteAddr"], c["headers"], cdn)
             got = d["name"] if d else None
         else:
@@ -44,6 +47,19 @@ def main():
         if got != c["expect"]:
             print("FAIL %s: got %r want %r" % (c["name"], got, c["expect"]))
             fail += 1
+
+    # offline resolver self-check (auto-detect with a stubbed fetch — no network)
+    vis = ["203.0.113.0/24", "2001:db8:cf::/48"]
+    res = create_resolver(auto=True, fetch=lambda url: "\n".join(vis) if "cloudflare" in url else "")
+    checks = [
+        (res.resolve("203.0.113.10", {"cf-connecting-ip": "192.0.2.7"}), "192.0.2.7"),
+        (res.resolve("192.0.2.55", {"cf-connecting-ip": "10.0.0.1"}), "192.0.2.55"),
+    ]
+    for got, want in checks:
+        if got != want:
+            print("FAIL resolver: got %r want %r" % (got, want))
+            fail += 1
+
     if fail:
         sys.exit("PYTHON: %d failed" % fail)
     print("PYTHON: all %d vectors passed" % len(cases))
