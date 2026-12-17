@@ -265,14 +265,55 @@ function extractChain(name: string, lh: Record<string, string[]>, demap: boolean
   return out;
 }
 
-/** header signatures for advisory CDN detection (never authoritative). */
-const CDN_SIGNATURES: Array<{ name: string; header: string; sig: string[] }> = [
-  { name: "cloudflare", header: "cf-connecting-ip", sig: ["cf-connecting-ip", "cf-ray"] },
-  { name: "cloudfront", header: "cloudfront-viewer-address", sig: ["x-amz-cf-id"] },
-  { name: "fastly", header: "fastly-client-ip", sig: ["fastly-client-ip"] },
-  { name: "akamai", header: "true-client-ip", sig: ["true-client-ip"] },
-  { name: "azure", header: "x-azure-clientip", sig: ["x-azure-clientip", "x-azure-ref"] },
-];
+/**
+ * Built-in CDN registry: for a known CDN, the client-IP `header` it sets is a fixed,
+ * vendor-published fact — so you never hand-write it (and can't typo its case). You only
+ * supply the `ranges` (which change over time). Use {@link cdn} to build a CdnConfig.
+ */
+export const KNOWN_CDNS: Record<
+  string,
+  { header: string; signatures: string[]; rangesUrl: string }
+> = {
+  cloudflare: {
+    header: "cf-connecting-ip",
+    signatures: ["cf-connecting-ip", "cf-ray"],
+    rangesUrl: "https://www.cloudflare.com/ips-v4",
+  },
+  fastly: {
+    header: "fastly-client-ip",
+    signatures: ["fastly-client-ip"],
+    rangesUrl: "https://api.fastly.com/public-ip-list",
+  },
+  cloudfront: {
+    header: "cloudfront-viewer-address",
+    signatures: ["x-amz-cf-id"],
+    rangesUrl: "https://ip-ranges.amazonaws.com/ip-ranges.json",
+  },
+  akamai: {
+    header: "true-client-ip",
+    signatures: ["true-client-ip"],
+    rangesUrl: "", // no stable published list — use your origin-ingress range
+  },
+  azure: {
+    header: "x-azure-clientip",
+    signatures: ["x-azure-clientip", "x-azure-ref"],
+    rangesUrl: "https://www.microsoft.com/en-us/download/details.aspx?id=56519",
+  },
+};
+
+/**
+ * Build a CdnConfig from a **known** CDN name + the ranges you loaded (from
+ * `rangesUrl`, refreshed periodically). The header name comes from the registry — no
+ * typos. For a provider not in the registry, pass a CdnConfig literal instead.
+ *
+ *   import { cdn, realIP } from "@argus-lib/real-ip";
+ *   const cf = cdn("cloudflare", await loadRanges(KNOWN_CDNS.cloudflare.rangesUrl));
+ */
+export function cdn(name: string, ranges: string[]): CdnConfig {
+  const known = KNOWN_CDNS[name];
+  if (!known) throw new Error(`real-ip: unknown CDN '${name}' — pass a CdnConfig {name,header,ranges}`);
+  return { name, header: known.header, ranges };
+}
 
 interface DetectedCdn {
   name: string;
@@ -309,8 +350,8 @@ export function detectCdn(
  */
 export function cdnHint(headers: Record<string, string | string[] | undefined>): string | null {
   const lh = lowerKeys(headers);
-  for (const s of CDN_SIGNATURES) {
-    if (s.sig.some((h) => h in lh)) return s.name;
+  for (const [name, info] of Object.entries(KNOWN_CDNS)) {
+    if (info.signatures.some((h) => h in lh)) return name;
   }
   return null;
 }

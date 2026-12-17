@@ -46,7 +46,7 @@ real-ip/
 | `trustedProxies` | `["127.0.0.0/8","::1/128"]` (loopback only — **fail closed**) |
 | `headerOrder` | `["x-forwarded-for","forwarded","x-real-ip"]` |
 | `demapIpv4` | `true` |
-| `cdn` | `[]` — `{name, header, ranges}`; a peer inside a CDN's ranges resolves from its header |
+| `cdn` | `[]` — `CdnConfig[]`; build with `cdn("cloudflare", ranges)` (header auto-filled) |
 
 ## CDN edge vs direct connection
 
@@ -58,14 +58,31 @@ presence, which is forgeable):
 - neither → **direct** → the socket peer, headers ignored.
 
 ```ts
-import { realIP, detectCdn, cdnHint } from "@argus-lib/real-ip";
+import { realIP, detectCdn, cdnHint, cdn, KNOWN_CDNS } from "@argus-lib/real-ip";
 
-const cdn = [{ name: "cloudflare", header: "cf-connecting-ip", ranges: cloudflareRanges }];
+// You supply ONLY the ranges (fetched from the vendor's published list, refreshed
+// periodically). The header name is a fixed vendor fact — the library provides it.
+const ranges = (await (await fetch(KNOWN_CDNS.cloudflare.rangesUrl)).text())
+  .split("\n").filter(Boolean);
+const cloudflare = cdn("cloudflare", ranges);   // → { name, header: "cf-connecting-ip", ranges }
 
-detectCdn(peer, headers, cdn);          // → { name, clientIp } | null   (authoritative)
-cdnHint(headers);                        // → "cloudflare" | null          (advisory, LOG ONLY)
-realIP(peer, headers, { trustedProxies: ["10.0.0.0/8"], cdn });
+detectCdn(peer, headers, [cloudflare]);   // → { name, clientIp } | null   (authoritative)
+cdnHint(headers);                          // → "cloudflare" | null          (advisory, LOG ONLY)
+realIP(peer, headers, { trustedProxies: ["10.0.0.0/8"], cdn: [cloudflare] });
 ```
+
+### Where does the config come from?
+
+| field | source | you write it? |
+|---|---|---|
+| `ranges` | the vendor's published IP-range endpoint (`KNOWN_CDNS[name].rangesUrl`) — fetch + refresh on a schedule | yes (fetched, not typed) |
+| `header` | fixed, vendor-published → comes from `KNOWN_CDNS` via `cdn(name, ranges)` | **no** |
+| `name` | your label (must match a `KNOWN_CDNS` key when using the `cdn()` helper) | yes |
+
+**Never hard-code ranges** — they change. Fetch `rangesUrl` and refresh (a cron / startup
+job). For a provider not in `KNOWN_CDNS` (e.g. Akamai, which publishes no stable list), pass a
+`CdnConfig` literal with the header you know and the ranges you trust (typically your
+origin-ingress range). See [`docs/nginx.md`](docs/nginx.md) for the same model in nginx.
 
 Full nginx configuration for Cloudflare / Fastly / CloudFront / Akamai / Azure / GCP — plus
 the direct and own-LB cases — is in **[`docs/nginx.md`](docs/nginx.md)**.

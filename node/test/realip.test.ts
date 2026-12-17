@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   type CdnConfig,
   type RealIpOptions,
+  cdn,
   cdnHint,
   detectCdn,
   isTrustedIp,
@@ -57,6 +58,21 @@ describe("real-ip conformance vectors", () => {
       }
     });
   }
+});
+
+describe("cdn registry", () => {
+  it("supplies the vendor header (no hand-typing)", () => {
+    const cf = cdn("cloudflare", ["203.0.113.0/24"]);
+    expect(cf).toEqual({
+      name: "cloudflare",
+      header: "cf-connecting-ip",
+      ranges: ["203.0.113.0/24"],
+    });
+    expect(cdn("cloudfront", []).header).toBe("cloudfront-viewer-address");
+  });
+  it("throws for an unknown CDN (use a CdnConfig literal)", () => {
+    expect(() => cdn("nope", [])).toThrow(/unknown CDN/);
+  });
 });
 
 describe("cdnHint (advisory)", () => {
