@@ -33,7 +33,6 @@ interface Addr {
   fam: Fam;
 }
 
-const OCTET = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 const OCTET_NOLEADZ = /^(0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])$/;
 
 /** Parse a dotted-quad into octets, rejecting leading zeros / out-of-range. */
@@ -297,7 +296,7 @@ export function detectCdn(
   const lh = lowerKeys(headers);
   for (const entry of cdn) {
     if (!isTrustedIp(peer, entry.ranges)) continue;
-    const raw = lh[entry.header];
+    const raw = lh[entry.header.toLowerCase()];
     const v = raw && raw.length ? raw[0]!.split(",")[0] : undefined;
     return { name: entry.name, clientIp: v ? normalize(v, demap) : null };
   }
@@ -338,7 +337,7 @@ export function realIP(
   if (opts.cdn && opts.cdn.length > 0) {
     for (const entry of opts.cdn) {
       if (isTrustedIp(peer, entry.ranges)) {
-        const raw = lh[entry.header];
+        const raw = lh[entry.header.toLowerCase()];
         const v = raw && raw.length ? raw[0]!.split(",")[0] : undefined;
         const client = v ? normalize(v, demap) : null;
         if (client) return client;
