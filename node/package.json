@@ -1,6 +1,6 @@
 {
   "name": "@argus-lib/real-ip",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Argus real client IP resolution behind proxies/CDNs — fail-closed trusted-proxy walk, RFC 7239 + XFF, canonical IPv4/IPv6. Zero dependencies.",
   "type": "module",
   "license": "Apache-2.0",
