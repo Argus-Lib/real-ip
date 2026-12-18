@@ -31,7 +31,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Argus-Lib/real-ip.git"
+    "url": "git+https://github.com/Argus-Lib/real-ip.git",
+    "directory": "node"
   },
   "homepage": "https://github.com/Argus-Lib/real-ip#readme",
   "bugs": {
