@@ -26,7 +26,10 @@ permissions:
 
 jobs:
   npm-publish:
-    uses: Argus-Lib/.github/.github/workflows/npm-publish.yml@main
+    # The org-profile repo is itself named `.github`; the template lives at
+    # `workflows/` inside it, so the reference is owner/.github/workflows/… (not
+    # a second `.github/` segment).
+    uses: Argus-Lib/.github/workflows/npm-publish.yml@main
     # Forwards ARGUS_LIB_NPM_TOKEN (org secret) → NODE_AUTH_TOKEN inside the template.
     secrets: inherit
     with:
